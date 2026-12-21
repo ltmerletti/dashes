@@ -1,0 +1,99 @@
+import { join } from 'node:path'
+import type { Channel } from './contracts.js'
+import type { Settings } from './config.js'
+import { Coordinator, type CoordinatorOptions } from './coordinator.js'
+import { mainTools, workerTools } from './protocol.js'
+import { SandboxRuntime } from './sandbox/runtime.js'
+import { Store } from './store.js'
+import { T3Detach, T3Runtime } from './t3/index.js'
+import { DockerWorkspace } from './workspace/docker-workspace.js'
+
+export function t3Runtime(config: Settings, token: string, projectForJob?: (jobId: string) => string) {
+  const model = { instanceId: config.provider, model: config.model }
+  return new T3Runtime({
+    environment: 'sandboxed',
+    endpoint: config.t3.endpoint,
+    expectedEnvironmentId: config.t3.environmentId,
+    token,
+    main: { projectId: config.mainProject.projectId, model },
+    worker: {
+      workspace: { kind: 'project', projectId: config.workerProjects[0].projectId },
+      model,
+      projectForJob,
+    },
+  })
+}
+
+export interface Service {
+  app: Coordinator
+  /** Runs until the channel closes or the signal aborts. */
+  serve(firstOffset: number, signal: AbortSignal): Promise<void>
+}
+
+/** Puts the parts together. The caller must hold the service lock for `home`. */
+export function createService(
+  home: string,
+  config: Settings,
+  token: string,
+  store: Store,
+  channel: Channel,
+  options: CoordinatorOptions = {},
+): Service {
+  const { sandbox } = config
+  const workspace = new DockerWorkspace({
+    stateDir: join(home, 'workspaces'),
+    image: sandbox.image,
+    binary: sandbox.dockerBinary,
+    socket: sandbox.dockerSocket,
+    runSeconds: sandbox.minutes * 60,
+    memoryMb: sandbox.memoryMb,
+    egress: { requestTimeoutMs: 300_000 },
+  })
+  // Each needs the other: T3 asks which project a Job's run was given, and the sandbox starts T3 turns.
+  const t3 = t3Runtime(config, token, (jobId) => runtime.projectForJob(jobId))
+  const runtime = new SandboxRuntime(t3, {
+    home,
+    mainFolder: config.mainProject.folder,
+    slots: config.workerProjects,
+    mainTools,
+    workerTools,
+    workspace,
+  })
+  const app = new Coordinator(store, runtime, channel, {
+    maxWorkers: config.workerProjects.length,
+    timezone: config.timezone,
+    quietHours: config.quietHours,
+    turnTimeoutMs: sandbox.minutes * 60_000,
+    ...options,
+  })
+  return {
+    app,
+    async serve(firstOffset, signal) {
+      const stopped = new AbortController()
+      const both = AbortSignal.any([signal, stopped.signal])
+      await workspace.sweep()
+      await runtime.start()
+      await t3.settleWorkers(config.workerProjects.map(({ projectId }) => projectId), signal)
+      try {
+        const clock = setInterval(() => {
+          try {
+            app.tick()
+          } catch (error) {
+            stopped.abort(error)
+          }
+        }, 500)
+        try {
+          await channel.receive(app.offset(firstOffset), async (event) => app.accept(event), both)
+        } catch (error) {
+          if (!both.aborted) throw error
+        } finally {
+          clearInterval(clock)
+        }
+        if (stopped.signal.aborted) throw stopped.signal.reason
+      } finally {
+        await app.stop(new T3Detach())
+        await runtime.stop()
+      }
+    },
+  }
+}

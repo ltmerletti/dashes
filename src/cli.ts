@@ -1,0 +1,220 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process'
+import { existsSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import { stdin, stdout } from 'node:process'
+import { createInterface } from 'node:readline/promises'
+import { Writable } from 'node:stream'
+import { ZodError, z } from 'zod'
+import { pairing, privateDir, readPrivate, replacePrivate, savePrivate, settings } from './config.js'
+import { demo } from './demo.js'
+import { createService, t3Runtime } from './service.js'
+import { configure, findOnPath } from './setup.js'
+import { Store } from './store.js'
+import { T3LoginError, T3RuntimeError, loginToT3 } from './t3/index.js'
+import { TelegramChannel, TelegramPairingError, pairTelegram } from './telegram/index.js'
+import { TerminalChannel } from './terminal.js'
+
+/** Its message is safe to print. */
+class Usage extends Error {}
+const help = `Dashes · one assistant you can text
+
+  setup      Connect T3, create the projects and pick a model
+  check      Test the T3 connection, model and projects
+  chat       Talk to Dashes in this terminal
+  pair       Connect a Telegram bot
+  run        Start the service on Telegram
+  login      Sign in to T3 again
+  inspect    Show recent turns and messages
+  demo       Watch a scripted example, offline
+
+State lives in ~/.local/state/dashes. Set DASHES_HOME to use another folder.`
+
+async function ask(prompt: string, { hidden = false, fallback = '' } = {}) {
+  if (!stdin.isTTY) throw new Usage('This needs an interactive terminal.')
+  const mute = new Writable({ write: (_data, _encoding, done) => done() })
+  const rl = createInterface({ input: stdin, output: hidden ? mute : stdout, terminal: true })
+  const interrupt = new AbortController()
+  rl.on('SIGINT', () => interrupt.abort())
+  const shown = fallback ? `${prompt} [${fallback}] ` : `${prompt} `
+  try {
+    if (hidden) stdout.write(shown)
+    return (await rl.question(hidden ? '' : shown, { signal: interrupt.signal })).trim() || fallback
+  } finally {
+    rl.close()
+    if (hidden) stdout.write('\n')
+  }
+}
+async function pick<T>(title: string, items: T[], label: (item: T) => string): Promise<T> {
+  console.log(`\n${title}`)
+  items.forEach((item, index) => console.log(`  ${index + 1}. ${label(item)}`))
+  for (;;) {
+    const item = items[Number(await ask('Number:')) - 1]
+    if (item !== undefined) return item
+  }
+}
+
+const signIn = z.strictObject({ token: z.string().min(1), expiresAt: z.iso.datetime() })
+
+async function login(home: string, endpoint: string, signal: AbortSignal) {
+  const result = await loginToT3({
+    endpoint,
+    signal,
+    onUrl: (url) => console.log(`\nOpen this link, choose "Full access" and approve:\n\n${url}\n`),
+  })
+  if (result.access !== 'full-access' && result.access !== 'unknown')
+    throw new Usage('Dashes needs Full access in T3 to start agents. Run this again and choose it.')
+  const saved = { token: result.token, expiresAt: result.expiresAt.toISOString() }
+  replacePrivate(home, 't3.json', JSON.stringify(saved))
+  const file = join(home, 'state.sqlite')
+  if (existsSync(file)) {
+    const store = new Store(file)
+    store.newSignIn()
+    store.close()
+  }
+  console.log('Signed in to T3.')
+  return saved
+}
+
+async function setup(home: string, signal: AbortSignal) {
+  console.log('In T3, open Settings → Sharing & access and copy the MCP URL.')
+  const endpoint = await ask('MCP URL:', { fallback: 'http://127.0.0.1:3773/mcp' })
+  const { token } = await login(home, endpoint, signal)
+  const config = await configure(
+    home,
+    {
+      endpoint,
+      token,
+      piBinary: await ask('Full path to Pi:', { fallback: findOnPath('pi') }),
+      timezone: await ask('Your timezone:', { fallback: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+      async chooseProvider(launcher, list) {
+        console.log(`\nIn T3, open Settings → Providers and add another Pi entry called "Dashes".`)
+        console.log(`Set its binary path to:\n\n  ${launcher}\n`)
+        await ask('Press Enter when it says it is ready.')
+        const found = await list()
+        if (!found.length) throw new Usage('T3 lists no working Pi entries. Check the new one, then run setup again.')
+        const provider = await pick('Which entry did you just add?', found, ({ name }) => name)
+        const model = await pick('Which model should Dashes use?', provider.models, (name) => name)
+        return { provider: provider.id, model }
+      },
+    },
+    signal,
+  )
+  console.log(await t3Runtime(config, token).probe(signal))
+  console.log('\nReady. Try `dashes chat`, or `dashes pair` to use Telegram.')
+}
+
+function inspect(home: string) {
+  const store = new Store(join(home, 'state.sqlite'))
+  try {
+    console.table(
+      store.rows(
+        'SELECT id,kind,status,job,finished-started AS ms,thread_id FROM turns ORDER BY id DESC LIMIT 20',
+      ),
+    )
+    console.table(
+      store.rows('SELECT id,status,job,substr(body,1,60) AS body FROM outbox ORDER BY id DESC LIMIT 20'),
+    )
+  } finally {
+    store.close()
+  }
+}
+
+async function serve(home: string, command: 'chat' | 'run', signal: AbortSignal) {
+  const config = settings.parse(JSON.parse(readPrivate(home, 'config.json')))
+  const { token, expiresAt } = signIn.parse(JSON.parse(readPrivate(home, 't3.json')))
+  let firstOffset = 0
+  let channel
+  if (command === 'chat') channel = new TerminalChannel()
+  else {
+    if (!existsSync(join(home, 'pair.json'))) throw new Usage('Run `dashes pair` first.')
+    const owner = pairing.parse(JSON.parse(readPrivate(home, 'pair.json')))
+    firstOffset = owner.offset
+    channel = new TelegramChannel({
+      ...owner,
+      token: readPrivate(home, 'telegram.token'),
+      onPollError: () => console.error('Telegram did not answer. Trying again.'),
+    })
+  }
+  const store = new Store(join(home, 'state.sqlite'))
+  let reminder: NodeJS.Timeout | undefined
+  try {
+    const service = createService(home, config, token, store, channel, {
+      channelName: command === 'chat' ? 'terminal' : 'telegram',
+    })
+    const warn = () => {
+      const days = Math.max(0, Math.floor((Date.parse(expiresAt) - Date.now()) / 86_400_000))
+      if (days < 5)
+        service.app.notice(`My T3 sign-in runs out in ${days} days. Run "dashes login" on my computer.`)
+    }
+    warn()
+    reminder = setInterval(warn, 86_400_000)
+    console.log(command === 'chat' ? 'Say something. Ctrl-C to leave.' : 'Dashes is running. Ctrl-C to stop.')
+    await service.serve(firstOffset, signal)
+  } finally {
+    clearInterval(reminder)
+    store.close()
+  }
+}
+
+async function main([command, ...rest]: string[]) {
+  process.umask(0o077)
+  if (!command || command === '--help' || command === 'help') return console.log(help)
+  if (rest.length || !['setup', 'check', 'chat', 'pair', 'run', 'login', 'inspect', 'demo'].includes(command))
+    throw new Usage(help)
+  if (command === 'demo') return demo()
+  const home = privateDir()
+  if (command === 'inspect') return inspect(home)
+  if (['check', 'chat', 'run', 'login'].includes(command) && !existsSync(join(home, 'config.json')))
+    throw new Usage('Run `dashes setup` first.')
+
+  const shutdown = new AbortController()
+  process.once('SIGTERM', () => shutdown.abort())
+  process.once('SIGINT', () => shutdown.abort())
+  const lock = join(home, 'service.lock')
+  if (existsSync(lock)) {
+    const pid = Number(readPrivate(home, 'service.lock'))
+    // After a reboot the number may belong to another program, so look at what it runs.
+    const { stdout } = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' })
+    if (Number.isInteger(pid) && pid > 0 && /(cli\.js|\bdashes) (setup|check|chat|pair|run|login)\b/.test(stdout ?? '')) throw new Usage(`Dashes is already running here (process ${pid}).`)
+    unlinkSync(lock)
+  }
+  savePrivate(home, 'service.lock', String(process.pid))
+  try {
+    if (command === 'setup') return await setup(home, shutdown.signal)
+    if (command === 'pair') {
+      const token = await ask('Telegram bot token from @BotFather:', { hidden: true })
+      const identity = await pairTelegram(
+        token,
+        (url) => console.log(`\nOpen this link on your phone and press Start:\n\n${url}\n`),
+        async (owner) =>
+          (await ask(`Pair with Telegram user ${owner.userId}? Type yes:`)) === 'yes',
+        shutdown.signal,
+      )
+      replacePrivate(home, 'telegram.token', token)
+      replacePrivate(home, 'pair.json', JSON.stringify(identity))
+      // Another bot counts its messages from another number.
+      const store = new Store(join(home, 'state.sqlite'))
+      store.setOffset('offset:telegram', identity.offset, Date.now())
+      store.close()
+      return console.log('Paired. Telegram can read bot chats, so keep anything sensitive out of them.')
+    }
+    if (command === 'chat' || command === 'run') return await serve(home, command, shutdown.signal)
+    const config = settings.parse(JSON.parse(readPrivate(home, 'config.json')))
+    if (command === 'login') return void (await login(home, config.t3.endpoint, shutdown.signal))
+    const { token } = signIn.parse(JSON.parse(readPrivate(home, 't3.json')))
+    console.log(await t3Runtime(config, token).probe(shutdown.signal))
+  } finally {
+    unlinkSync(lock)
+  }
+}
+
+main(process.argv.slice(2)).catch((error: unknown) => {
+  if (error instanceof ZodError)
+    console.error('Check these settings:', error.issues.map((issue) => issue.path.join('.')).join(', '))
+  else if (error instanceof T3RuntimeError) console.error(`T3: ${error.message} (${error.code})`)
+  else if (error instanceof T3LoginError) console.error(`T3 sign-in: ${error.message}`)
+  else if (error instanceof TelegramPairingError) console.error('Pairing failed:', error.reason)
+  else console.error(error instanceof Error ? error.message : 'Something went wrong.')
+  process.exitCode = 1
+})
