@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+.pnpm-store/
+.dashes/
+.env
+.env.*
+*.sqlite*
+*.tsbuildinfo
+.DS_Store

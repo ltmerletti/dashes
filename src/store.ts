@@ -1,0 +1,201 @@
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import type { Schedule } from './schedule.js'
+
+export interface Change {
+  objective?: string
+  schedule?: Schedule
+  urgent?: boolean
+}
+export interface Job {
+  id: number
+  objective: string
+  state: 'proposed' | 'active' | 'paused' | 'stopped' | 'finished' | 'expired' | 'failed'
+  /** Advances when unfinished work becomes obsolete. Results from an older revision are dropped. */
+  revision: number
+  /** Null for a one-time task. */
+  schedule: Schedule | null
+  urgent: number
+  /** The next scheduled run, or NEVER once a one-time task has been handed out. */
+  due: number
+  handoff: string | null
+  /** Failed runs in a row. */
+  failures: number
+  retry_at: number | null
+  /** An edit waiting for /confirm. */
+  change: Change | null
+  confirm_by: number | null
+}
+export interface Turn {
+  id: number
+  kind: 'owner' | 'worker' | 'review' | 'summary'
+  job: number | null
+  revision: number | null
+  body: string
+  reply_to: string | null
+  input: string | null
+  attempt: number
+  not_before: number
+  /** The worker turn a review is about. */
+  report: number | null
+}
+export interface Delivery {
+  id: number
+  body: string
+}
+export const NEVER = Number.MAX_SAFE_INTEGER
+
+/** Append only. Each entry runs once, and `user_version` counts the ones applied. */
+const migrations = [
+  `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS inbox (
+    update_id INTEGER PRIMARY KEY, message_id TEXT UNIQUE NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY, objective TEXT NOT NULL, state TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1, interval_s INTEGER, due INTEGER NOT NULL,
+    handoff TEXT
+  );
+  CREATE INDEX IF NOT EXISTS due_jobs ON jobs(state,due);
+  CREATE TABLE IF NOT EXISTS turns (
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL,
+    job INTEGER REFERENCES jobs(id), revision INTEGER, reply_to TEXT,
+    status TEXT NOT NULL DEFAULT 'queued', request_id TEXT UNIQUE,
+    thread_id TEXT, run_id TEXT, input TEXT, output TEXT, started INTEGER, finished INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS pending ON turns(status,kind,id);
+  CREATE INDEX IF NOT EXISTS by_job ON turns(job,kind,status);
+  CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY, body TEXT NOT NULL, job INTEGER REFERENCES jobs(id),
+    revision INTEGER, status TEXT NOT NULL DEFAULT 'queued', message_id TEXT
+  );
+  CREATE INDEX IF NOT EXISTS waiting ON outbox(status,id);`,
+
+  `ALTER TABLE jobs ADD COLUMN schedule TEXT;
+  UPDATE jobs SET schedule=json_object('every',interval_s) WHERE interval_s IS NOT NULL;
+  ALTER TABLE jobs DROP COLUMN interval_s;
+  ALTER TABLE jobs ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE jobs ADD COLUMN retry_at INTEGER;
+  ALTER TABLE jobs ADD COLUMN change TEXT;
+  ALTER TABLE jobs ADD COLUMN confirm_by INTEGER;
+  UPDATE jobs SET confirm_by=due WHERE state='proposed';
+  UPDATE jobs SET state='paused' WHERE state='failed' AND schedule IS NOT NULL;
+  ALTER TABLE turns ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE turns ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE turns ADD COLUMN report INTEGER REFERENCES turns(id);
+  ALTER TABLE outbox ADD COLUMN at INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE outbox ADD COLUMN hold INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE outbox ADD COLUMN report INTEGER REFERENCES turns(id);
+  CREATE INDEX sent_messages ON outbox(message_id);
+  CREATE TABLE actions (
+    id INTEGER PRIMARY KEY, turn INTEGER NOT NULL REFERENCES turns(id), call TEXT NOT NULL,
+    receipt TEXT NOT NULL, note TEXT NOT NULL, told INTEGER NOT NULL, UNIQUE(turn,call)
+  );`,
+]
+
+/** One coordinator per database. Each asynchronous side effect has a durable claim. */
+export class Store {
+  private readonly db: DatabaseSync
+  constructor(path = ':memory:') {
+    this.db = new DatabaseSync(path)
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 3000;
+    `)
+    this.atomic(() => {
+      const { user_version } = this.one<{ user_version: number }>('PRAGMA user_version')!
+      if (user_version > migrations.length) throw new Error('This database needs a newer Dashes')
+      for (const sql of migrations.slice(user_version)) this.db.exec(sql)
+      this.db.exec(`PRAGMA user_version = ${migrations.length}`)
+    })
+  }
+  close() {
+    this.db.close()
+  }
+  exec(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).run(...args)
+  }
+  one<T>(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).get(...args) as T | undefined
+  }
+  rows<T>(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).all(...args) as T[]
+  }
+  atomic<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = fn()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  get(key: string) {
+    return this.one<{ value: string }>('SELECT value FROM settings WHERE key=?', key)?.value
+  }
+  set(key: string, value: string) {
+    this.exec('INSERT OR REPLACE INTO settings VALUES (?,?)', key, value)
+  }
+  /** Where a channel should carry on from, and when it last had news. */
+  setOffset(key: string, offset: number, at: number) {
+    this.set(key, String(offset))
+    this.set(`${key}:at`, String(at))
+  }
+  /** Takes the part of the query after WHERE. */
+  jobs(where: string, ...args: SQLInputValue[]): Job[] {
+    const parse = (json: unknown) => (json === null ? null : JSON.parse(String(json)))
+    return this.rows<Job>(`SELECT * FROM jobs WHERE ${where}`, ...args).map((job) => ({
+      ...job,
+      schedule: parse(job.schedule),
+      change: parse(job.change),
+    }))
+  }
+  job(id: number): Job | undefined {
+    return this.jobs('id=?', id)[0]
+  }
+  queue(kind: Turn['kind'], body: string, link: { job?: Job; replyTo?: string; report?: number } = {}) {
+    this.exec(
+      'INSERT INTO turns(kind,body,job,revision,reply_to,report) VALUES (?,?,?,?,?,?)',
+      kind,
+      body,
+      link.job?.id ?? null,
+      link.job?.revision ?? null,
+      link.replyTo ?? null,
+      link.report ?? null,
+    )
+  }
+  /**
+   * T3 recognises a repeated request only within one sign-in. After a new one, unfinished chat turns
+   * must be asked again from scratch. A turn that already did something is left for the next start to
+   * report, because asking again could repeat it.
+   */
+  newSignIn() {
+    this.exec(
+      `UPDATE turns SET status='queued',input=NULL,request_id=NULL
+       WHERE kind IN ('owner','review') AND status IN ('queued','running','uncertain','needs_input')
+       AND NOT EXISTS (SELECT 1 FROM actions WHERE turn=turns.id)`,
+    )
+  }
+  /**
+   * Continues an interrupted chat turn under its original request ID, so the runtime can pick up the same
+   * run. A worker cannot be continued because its sandbox is gone, so it needs a new run instead.
+   */
+  resumePending(id: number) {
+    return (
+      this.exec(
+        `UPDATE turns SET status='queued',not_before=0
+        WHERE id=? AND status IN ('uncertain','needs_input') AND kind!='worker' AND input IS NOT NULL
+        AND (job IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE jobs.id=turns.job AND jobs.revision=turns.revision))`,
+        id,
+      ).changes > 0
+    )
+  }
+  /** A lost acknowledgment is not permission to repeat a send or a launch. */
+  interrupted(): Turn[] {
+    this.exec("UPDATE outbox SET status='uncertain' WHERE status='sending'")
+    return this.rows<Turn>("SELECT * FROM turns WHERE status='running' ORDER BY id")
+  }
+}
