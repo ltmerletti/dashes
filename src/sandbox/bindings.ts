@@ -1,0 +1,91 @@
+import { createHash } from 'node:crypto'
+import { linkSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
+import { z } from 'zod'
+
+/**
+ * Tells the launcher which profile a T3 project folder has right now. The main folder always gives the
+ * main profile. A worker folder is a reusable slot that only works while Dashes has a run open in it.
+ */
+const socket = z.string().refine(isAbsolute)
+const tools = z.array(
+  z.strictObject({
+    name: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+    description: z.string(),
+    parameters: z.record(z.string(), z.unknown()),
+  }),
+)
+export const binding = z.discriminatedUnion('role', [
+  z.strictObject({ role: z.literal('main'), tools, toolSocket: socket }),
+  z.strictObject({ role: z.literal('worker'), tools, toolSocket: socket, workspaceSocket: socket }),
+])
+export type Binding = z.infer<typeof binding>
+
+const directory = (home: string) => join(home, 'bindings')
+const fileFor = (home: string, folder: string) =>
+  join(directory(home), createHash('sha256').update(realpathSync(folder)).digest('hex') + '.json')
+
+/** Forget every binding. A new service owns none of the sandboxes an old one opened. */
+export function resetBindings(home: string) {
+  rmSync(directory(home), { recursive: true, force: true })
+  mkdirSync(directory(home), { mode: 0o700 })
+}
+
+export interface Published {
+  /** The T3 thread that attached to this binding, if one has. */
+  thread(): string | undefined
+  remove(): void
+}
+
+export function publishBinding(home: string, folder: string, value: Binding): Published {
+  const file = fileFor(home, folder)
+  const owner = file + '.thread'
+  rmSync(owner, { force: true })
+  writeFileSync(file + '.new', JSON.stringify(binding.parse(value)), { mode: 0o600 })
+  renameSync(file + '.new', file)
+  return {
+    thread: () => readOwner(owner),
+    remove() {
+      rmSync(file, { force: true })
+      rmSync(owner, { force: true })
+    },
+  }
+}
+
+function readOwner(file: string) {
+  try {
+    return readFileSync(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+/**
+ * Called by the launcher. The first thread to arrive owns a worker binding. Only that thread can attach
+ * again, so an old thread reopened in a reused slot cannot enter the current run's sandbox.
+ */
+export function claimBinding(home: string, folder: string, threadId: string): Binding {
+  const file = fileFor(home, folder)
+  let value: Binding
+  try {
+    value = binding.parse(JSON.parse(readFileSync(file, 'utf8')))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      throw new Error('Dashes has no run open in this folder')
+    throw new Error('Dashes could not read the binding for this folder')
+  }
+  if (value.role === 'main') return value
+  const owner = file + '.thread'
+  const mine = `${owner}.${process.pid}`
+  writeFileSync(mine, threadId, { mode: 0o600 })
+  try {
+    linkSync(mine, owner)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    if (readOwner(owner) !== threadId) throw new Error('Another thread owns the run in this folder')
+  } finally {
+    rmSync(mine, { force: true })
+  }
+  return value
+}
