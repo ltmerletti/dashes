@@ -99,9 +99,11 @@ async function setup(home: string, signal: AbortSignal) {
       token,
       piBinary: await ask('Full path to Pi:', { fallback: findOnPath('pi') }),
       timezone: await ask('Your timezone:', { fallback: Intl.DateTimeFormat().resolvedOptions().timeZone }),
-      async chooseProvider(launcher, list) {
+      async chooseProvider(launcher, sessions, list) {
         console.log(`\nIn T3, open Settings → Providers and add another Pi entry called "Dashes".`)
         console.log(`Set its binary path to:\n\n  ${launcher}\n`)
+        console.log(`Add this environment variable:\n\n  PI_CODING_AGENT_SESSION_DIR=${sessions}\n`)
+        console.log("Then turn on Usage access for it, so T3's Usage page shows what Dashes costs.\n")
         await ask('Press Enter when it says it is ready.')
         const found = await list()
         if (!found.length) throw new Usage('T3 lists no working Pi entries. Check the new one, then run setup again.')

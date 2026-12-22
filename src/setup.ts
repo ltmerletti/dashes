@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import { promisify } from 'node:util'
 import { readPrivate, replacePrivate, settings, type Settings } from './config.js'
-import { installLauncher } from './sandbox/launcher.js'
+import { installLauncher, sessionsFolder } from './sandbox/launcher.js'
 import { T3Setup, type PiProvider } from './t3/index.js'
 
 const run = promisify(execFile)
@@ -41,8 +41,12 @@ export interface SetupChoices {
   piBinary: string
   timezone: string
   workers?: number
-  /** Called once the launcher exists. Returns the T3 provider entry that uses it, and a model. */
-  chooseProvider(launcher: string, list: () => Promise<PiProvider[]>): Promise<{ provider: string; model: string }>
+  /** Called once the launcher and the folder for Pi's sessions exist. Returns the T3 provider entry that uses them, and a model. */
+  chooseProvider(
+    launcher: string,
+    sessions: string,
+    list: () => Promise<PiProvider[]>,
+  ): Promise<{ provider: string; model: string }>
 }
 
 /** Creates the launcher, the T3 projects and the configuration. Running it again keeps edited settings. */
@@ -51,6 +55,8 @@ export async function configure(home: string, choices: SetupChoices, signal?: Ab
   const t3 = new T3Setup(choices.endpoint, choices.token)
   const { environmentId } = await t3.environment(signal)
   const launcher = installLauncher(home, choices.piBinary)
+  const sessions = sessionsFolder(home)
+  mkdirSync(sessions, { recursive: true, mode: 0o700 })
   const project = async (name: string, title: string) => {
     const path = join(home, 'projects', name)
     mkdirSync(path, { recursive: true, mode: 0o700 })
@@ -65,7 +71,7 @@ export async function configure(home: string, choices: SetupChoices, signal?: Ab
   const before = existsSync(join(home, 'config.json'))
     ? settings.safeParse(JSON.parse(readPrivate(home, 'config.json'))).data
     : undefined
-  const chosen = await choices.chooseProvider(launcher, () => t3.piProviders(signal))
+  const chosen = await choices.chooseProvider(launcher, sessions, () => t3.piProviders(signal))
   const config = settings.parse({
     t3: { endpoint: choices.endpoint, environmentId },
     mainProject,

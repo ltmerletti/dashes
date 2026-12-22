@@ -30,7 +30,7 @@ const { privateDir, replacePrivate } = (await import(
 const { configure } = (await import(
   new URL('../dist/setup.js', import.meta.url).href
 )) as typeof import('../src/setup.js')
-const { installLauncher } = (await import(
+const { installLauncher, sessionsFolder } = (await import(
   new URL('../dist/sandbox/launcher.js', import.meta.url).href
 )) as typeof import('../src/sandbox/launcher.js')
 const { t3Runtime } = (await import(
@@ -114,7 +114,7 @@ async function main(): Promise<void> {
   const serverHome = join(run, 'home')
   mkdirSync(join(data, 'userdata'), { recursive: true })
   mkdirSync(serverHome)
-  writeFileSync(join(data, 'userdata', 'settings.json'), JSON.stringify(serverSettings(installLauncher(dashesHome, pi), model), null, 2))
+  writeFileSync(join(data, 'userdata', 'settings.json'), JSON.stringify(serverSettings(installLauncher(dashesHome, pi), sessionsFolder(dashesHome), model), null, 2))
 
   const t3 = new T3Cli(cli, data, serverHome)
   t3.install()
@@ -174,13 +174,14 @@ function inside(path: string, folder: string): boolean {
   return path === folder || path.startsWith(folder.endsWith(sep) ? folder : folder + sep)
 }
 
-function serverSettings(binaryPath: string, model: string) {
+function serverSettings(binaryPath: string, sessions: string, model: string) {
   const off = OTHER_DRIVERS.map((driver) => [driver, { driver, enabled: false, usageAccess: 'denied' }])
   // T3 itself runs with an empty home folder. Pi needs the real one for its own profile, and this
   // shell's PATH, because T3 rebuilds its own from the login shell of that empty home.
   const environment = new Map([
     ['HOME', homedir()],
     ['PATH', process.env.PATH ?? ''],
+    ['PI_CODING_AGENT_SESSION_DIR', sessions],
   ])
   for (const entry of flags['pi-env']) {
     const [name, ...rest] = entry.split('=')
@@ -195,7 +196,7 @@ function serverSettings(binaryPath: string, model: string) {
         driver: 'pi',
         displayName: 'Dashes test Pi',
         enabled: true,
-        usageAccess: 'denied',
+        usageAccess: 'allowed',
         environment: [...environment].map(([name, value]) => ({ name, value })),
         config: { binaryPath },
       },

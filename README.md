@@ -24,7 +24,7 @@ Setup asks for T3's address. Give it the Tailscale one, like `https://server.you
 
 Then it prints a sign-in link. Open it on your laptop, choose **Full access** and approve. The browser ends on a page that won't load, because it's trying to reach Dashes on your laptop. Copy that page's address and paste it into setup. The sign-in lasts 30 days.
 
-Last, add a Pi provider in T3's settings with the path that setup prints.
+Last, add a Pi provider in T3's settings with the path and environment variable that setup prints, and turn on its **Usage access**. T3's Usage page then shows what Dashes costs.
 
 To chat in the terminal:
 

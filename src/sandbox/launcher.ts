@@ -85,6 +85,9 @@ export function planLaunch(home: string, cwd: string, argv: readonly string[], e
   }
 }
 
+/** Kept apart from the owner's own Pi sessions, so that T3 can show what Dashes alone uses. */
+export const sessionsFolder = (home: string) => join(home, 'pi-sessions')
+
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
 
 /** Writes the script to use as the binary path of a dedicated Pi provider in T3. */
