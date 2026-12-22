@@ -67,8 +67,11 @@ export interface DockerWorkspaceOptions {
   pidsLimit?: number
   workspaceSizeMb?: number
   tmpSizeMb?: number
+  openFiles?: number
   checkpointMaxBytes?: number
   egress?: boolean | EgressOptions
+  /** IANA name for the container's clock. */
+  timezone?: string
 }
 
 interface ResolvedWorkspaceConfig {
@@ -84,8 +87,10 @@ interface ResolvedWorkspaceConfig {
   pidsLimit: number
   workspaceSizeMb: number
   tmpSizeMb: number
+  openFiles: number
   checkpointMaxBytes: number
   egress: ResolvedEgressOptions
+  timezone: string
 }
 
 const optionsSchema = z.strictObject({
@@ -96,14 +101,15 @@ const optionsSchema = z.strictObject({
     .default('python:3.13-alpine'),
   binary: z.string().refine(isAbsolute).default('/usr/local/bin/docker'),
   socket: z.string().refine(isAbsolute).default('/var/run/docker.sock'),
-  runSeconds: z.number().int().min(5).max(1800).default(900),
+  runSeconds: z.number().int().min(5).max(32_400).default(900),
   commandTimeoutMs: z.number().int().min(100).max(300_000).default(120_000),
-  requestLimit: z.number().int().min(1).max(2000).default(200),
+  requestLimit: z.number().int().min(1).max(10_000).default(200),
   memoryMb: z.number().int().min(64).max(8192).default(512),
   cpus: z.number().min(0.1).max(8).default(1),
   pidsLimit: z.number().int().min(16).max(4096).default(256),
   workspaceSizeMb: z.number().int().min(4).max(2048).default(128),
   tmpSizeMb: z.number().int().min(4).max(1024).default(64),
+  openFiles: z.number().int().min(64).max(65_536).default(512),
   checkpointMaxBytes: z
     .number()
     .int()
@@ -111,6 +117,7 @@ const optionsSchema = z.strictObject({
     .max(512 * 1024 * 1024)
     .optional(),
   egress: z.union([z.boolean(), z.record(z.string(), z.unknown())]).optional(),
+  timezone: z.string().regex(/^[A-Za-z0-9_+\/-]{1,64}$/).default('UTC'),
 })
 
 const networkInspectSchema = z.object({
@@ -232,8 +239,10 @@ export class DockerWorkspace {
       pidsLimit: parsed.pidsLimit,
       workspaceSizeMb: parsed.workspaceSizeMb,
       tmpSizeMb: parsed.tmpSizeMb,
+      openFiles: parsed.openFiles,
       checkpointMaxBytes: parsed.checkpointMaxBytes ?? defaultCheckpointBytes,
       egress,
+      timezone: parsed.timezone,
     }
   }
 
@@ -368,6 +377,7 @@ export class DockerWorkspace {
           throw new Error('Internal workspace network is missing an IPv4 subnet')
         }
 
+        const proxyFiles = Math.max(256, config.egress.maxConnections * 4)
         proxyCreateAttempted = true
         checked(
           await docker(
@@ -393,7 +403,8 @@ export class DockerWorkspace {
               `--memory=${config.egress.proxyMemoryMb}m`,
               `--memory-swap=${config.egress.proxyMemoryMb}m`,
               '--cpus=0.5',
-              '--ulimit=nofile=256:256',
+              // Each connection has two ends.
+              `--ulimit=nofile=${proxyFiles}:${proxyFiles}`,
               '--env=LANG=C.UTF-8',
               '--workdir=/',
               '--entrypoint=/usr/local/bin/python3',
@@ -478,13 +489,14 @@ export class DockerWorkspace {
             `--memory=${config.memoryMb}m`,
             `--memory-swap=${config.memoryMb}m`,
             `--cpus=${config.cpus}`,
-            '--ulimit=nofile=512:512',
+            `--ulimit=nofile=${config.openFiles}:${config.openFiles}`,
             `--ulimit=fsize=${fsizeBytes}:${fsizeBytes}`,
             `--tmpfs=/workspace:rw,nosuid,nodev,exec,size=${config.workspaceSizeMb}m,nr_inodes=${workspaceInodes},uid=1000,gid=1000,mode=0700`,
             `--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=${config.tmpSizeMb}m,nr_inodes=${tmpInodes},uid=1000,gid=1000,mode=0700`,
             '--env=HOME=/workspace',
             '--env=TMPDIR=/tmp',
             '--env=LANG=C.UTF-8',
+            `--env=TZ=${config.timezone}`,
             ...proxyEnv,
             '--workdir=/',
             '--entrypoint=/bin/sleep',

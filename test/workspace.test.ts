@@ -129,7 +129,7 @@ test('validates configurable limits and pi socket timeout covers max command tim
   } finally {
     await run.cancel()
   }
-  expect(() => new DockerWorkspace({ stateDir, runSeconds: 1801 })).toThrow()
+  expect(() => new DockerWorkspace({ stateDir, runSeconds: 32_401 })).toThrow()
   expect(() => new DockerWorkspace({ stateDir, commandTimeoutMs: 300_001 })).toThrow()
   expect(() => new DockerWorkspace({ stateDir, memoryMb: 32 })).toThrow()
   expect(() => new DockerWorkspace({ stateDir, cpus: 0 })).toThrow()

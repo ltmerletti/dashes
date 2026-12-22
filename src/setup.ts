@@ -8,14 +8,15 @@ import { T3Setup, type PiProvider } from './t3/index.js'
 
 const run = promisify(execFile)
 export const WORKER_IMAGE = 'dashes-worker:dev'
+export const BROWSER_IMAGE = 'dashes-browser:dev'
 
 export function findOnPath(name: string) {
   const folder = (process.env.PATH ?? '').split(delimiter).find((dir) => dir && existsSync(join(dir, name)))
   return folder && join(folder, name)
 }
 
-/** Finds the local Docker engine and checks that the worker image has been built. */
-export async function findDocker(image = WORKER_IMAGE) {
+/** Finds the local Docker engine and checks that the images for workers have been built. */
+export async function findDocker(image = WORKER_IMAGE, browserImage = BROWSER_IMAGE) {
   const dockerBinary = findOnPath('docker')
   if (!dockerBinary) throw new Error('Docker is not installed or not on PATH.')
   const context = ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}']
@@ -23,13 +24,15 @@ export async function findDocker(image = WORKER_IMAGE) {
   if (!host.startsWith('unix://')) throw new Error('Dashes needs Docker running on this machine.')
   const dockerSocket = realpathSync(host.slice('unix://'.length))
   try {
-    await run(dockerBinary, ['image', 'inspect', image])
+    await run(dockerBinary, ['image', 'inspect', image, browserImage])
   } catch {
     throw new Error(
-      `Build the worker image first:\n  docker build -t ${image} -f sandbox/worker.Dockerfile sandbox`,
+      `Build the images for workers first:
+  docker build -t ${image} -f sandbox/worker.Dockerfile sandbox
+  docker build -t ${browserImage} -f sandbox/browser.Dockerfile sandbox`,
     )
   }
-  return { image, dockerBinary, dockerSocket }
+  return { image, browserImage, dockerBinary, dockerSocket }
 }
 
 export interface SetupChoices {

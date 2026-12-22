@@ -60,7 +60,7 @@ function setup(agents: Agents = {}, options: CoordinatorOptions & { at?: string 
           : kind === 'owner'
             ? await (agents.owner ?? (() => 'Still here'))(context.ownerMessage, turn)
             : kind === 'review'
-              ? await (agents.review ?? (({ context }) => `Found: ${context.report.summary}`))(turn)
+              ? await (agents.review ?? review)(turn)
               : 'The owner likes tea'
       return {
         threadId,
@@ -100,6 +100,11 @@ function setup(agents: Agents = {}, options: CoordinatorOptions & { at?: string 
   }
   const count = (kind: string) => turns.filter((turn) => turn.kind === kind).length
   return { db, app, say, ask, advance, turns, sent, channel, count, time: () => now }
+}
+
+const review: Turn = async ({ call, context }) => {
+  if (context.report.outcome !== 'quiet' || context.oneTime) return `Found: ${context.report.summary}`
+  await call('stay_quiet', {})
 }
 
 async function finish(call: ToolHandler, report: unknown): Promise<string> {
@@ -173,7 +178,6 @@ describe('conversation', () => {
       worker: ({ call }) => finish(call, report),
     })
     await ask('watch')
-    await ask('/confirm 1')
     report = quiet
     await advance(HOUR)
     await advance(HOUR)
@@ -331,7 +335,7 @@ describe('tools', () => {
     await ask('go')
     expect(refusals).toHaveLength(6)
     expect(refusals[0]).toContain('Only the owner')
-    expect(db.jobs('1')).toMatchObject([{ id: 1, state: 'finished', change: null }])
+    expect(db.jobs('1')).toMatchObject([{ id: 1, state: 'finished', schedule: null }])
     expect(sent.at(-1)).toBe('Tried')
   })
 
@@ -388,17 +392,15 @@ describe('tools', () => {
 })
 
 describe('repeating Jobs', () => {
-  it('confirms once, coalesces missed runs, passes the handoff and stays quiet', async () => {
+  it('starts right away, coalesces missed runs, passes the handoff and stays quiet', async () => {
     const { ask, app, db, advance, turns, sent, count } = setup({
       owner: every('1h'),
       worker: ({ call }) => finish(call, { ...quiet, handoff: 'read rows.csv' }),
     })
     await ask('repeat')
-    expect(sent[0]).toContain('New job #1, every hour:\nCheck the rows')
-    expect(sent[0]).toContain('/confirm 1')
-    expect(count('worker')).toBe(0)
+    expect(sent).toEqual(['#1 is on, every hour. Starting now.'])
     app.accept({ updateId: 0, messageId: 'in-0', text: 'duplicate' })
-    await ask('/confirm 1')
+    await app.drain()
     expect(count('worker')).toBe(1)
     await advance(5.5 * HOUR)
     expect(count('worker')).toBe(2)
@@ -408,7 +410,7 @@ describe('repeating Jobs', () => {
     expect(count('worker')).toBe(2)
     await advance(0.1 * HOUR)
     expect(count('worker')).toBe(3)
-    expect(sent).toHaveLength(2)
+    expect(sent).toHaveLength(1)
     await ask('/pause 1')
     await advance(10 * HOUR)
     expect(count('worker')).toBe(3)
@@ -433,7 +435,6 @@ describe('repeating Jobs', () => {
       { at: '2026-03-06T14:00Z' },
     )
     await ask('weekdays at 8:30')
-    await ask('/confirm 1')
     expect(count('worker')).toBe(0)
     await advance(Date.parse('2026-03-09T12:29Z') - time())
     expect(count('worker')).toBe(0)
@@ -441,25 +442,30 @@ describe('repeating Jobs', () => {
     expect(count('worker')).toBe(1)
   })
 
-  it('expires a proposal and never resends an ambiguous delivery by itself', async () => {
-    const { ask, advance, channel, count, db, sent } = setup({ owner: every('1h') })
+  it('never resends an ambiguous delivery by itself, but does on a plain yes', async () => {
+    const { ask, advance, channel, count, db, sent } = setup()
     channel.send.mockRejectedValueOnce(new Error('lost response'))
-    await ask('repeat')
+    await ask('hello')
     await advance(HOUR)
-    await ask('/confirm 1')
-    expect(sent).toEqual([
-      'One of my messages may not have reached you. /retry sends it again, /skip drops it.',
-      "#1 timed out. Ask me again and I'll set it up.",
-    ])
-    expect(count('worker')).toBe(0)
+    expect(sent).toEqual(['One of my messages may not have reached you. Want me to send it again?'])
     await ask('/status')
     expect(sent.at(-1)).toContain('1 of my messages may not have reached you')
-    await ask('/retry')
-    expect(sent.some((text) => text.startsWith('New job #1'))).toBe(true)
+    await ask('Send again!')
+    expect(sent).toContain('Still here')
+    expect(count('owner')).toBe(1)
     expect(db.one("SELECT 1 FROM outbox WHERE status='uncertain'")).toBeUndefined()
+
+    channel.send.mockRejectedValueOnce(new Error('lost response'))
+    await ask('hello')
+    await advance(HOUR)
+    await ask('yes')
+    expect(count('owner')).toBe(2)
+    // Nothing is waiting on an answer any more, so this one is for the agent.
+    await ask('yes')
+    expect(count('owner')).toBe(3)
   })
 
-  it('changes a Job only after confirmation and cancels work on the old instructions', async () => {
+  it('changes a Job right away and cancels work on the old instructions', async () => {
     const signals: AbortSignal[] = []
     const { ask, say, app, db, sent, count } = setup({
       owner: async (message, turn) =>
@@ -478,20 +484,13 @@ describe('repeating Jobs', () => {
         return finish(call, quiet).catch(() => 'late')
       },
     })
-    await ask('repeat')
-    say('/confirm 1')
+    say('repeat')
     await vi.waitFor(() => expect(signals).toHaveLength(1))
     say('change it')
-    await vi.waitFor(() =>
-      expect(sent.at(-1)).toContain('Change to #1, every day at 5:00 PM:\nCheck the columns'),
-    )
-    expect(sent.at(-1)).toContain('quiet hours')
-    expect(db.job(1)).toMatchObject({ objective: 'Check the rows', urgent: 0 })
-    expect(signals[0].aborted).toBe(false)
-    say('/confirm 1')
+    await vi.waitFor(() => expect(sent.at(-1)).toBe('#1 is on, every day at 5:00 PM. Next run is today at 5:00 PM.'))
     expect(signals[0].aborted).toBe(true)
     await app.drain()
-    expect(db.job(1)).toMatchObject({ objective: 'Check the columns', urgent: 1, change: null })
+    expect(db.job(1)).toMatchObject({ objective: 'Check the columns', urgent: 1 })
     // The owner picked a time, so the interrupted run is not made up before it.
     expect(count('worker')).toBe(1)
     expect(db.job(1)!.due).toBe(Date.parse('2026-01-05T22:00Z'))
@@ -511,15 +510,14 @@ describe('repeating Jobs', () => {
       },
     })
     await ask('repeat')
-    await ask('/confirm 1')
     await ask('please pause')
     expect(db.job(1)?.state).toBe('paused')
-    expect(sent.at(-1)).toBe('Paused #1. /resume 1 starts it again.')
+    expect(sent.at(-1)).toBe('Paused #1. Tell me when to start it again.')
     await ask('please resume')
     await ask('please stop')
     expect(db.job(1)?.state).toBe('stopped')
-    await ask('please confirm')
-    expect(receipts[0]).toBe('Paused #1. /resume 1 starts it again.')
+    await ask('please explode')
+    expect(receipts[0]).toBe('Paused #1. Tell me when to start it again.')
     expect(receipts[3]).toContain('Fix the arguments')
   })
 })
@@ -539,6 +537,40 @@ describe('one-time tasks', () => {
     expect(db.job(1)?.state).toBe('finished')
   })
 
+  it('takes a plain command with a number, and leaves other uses of the words to the agent', async () => {
+    const { ask, db, count, sent } = setup({
+      owner: (message, turn) => (message === 'watch it' ? every('1h')!(message, turn) : 'chatting'),
+    })
+    await ask('watch it')
+    await ask('pause 1')
+    expect(db.job(1)?.state).toBe('paused')
+    await ask('Resume #1')
+    expect(db.job(1)?.state).toBe('active')
+    for (const chat of ['yes', 'no', 'retry', 'stop asking me that', '/confirm 1']) await ask(chat)
+    expect(count('owner')).toBe(6)
+    expect(sent.at(-1)).toBe('chatting')
+  })
+
+  it('lets the agent retry a stuck Job when asked in plain words', async () => {
+    let broken = true
+    const { ask, count, turns } = setup({
+      owner: async (message, turn) => {
+        if (message === 'go') return start!(message, turn)
+        await turn.call('control_job', { job: 1, action: 'retry' })
+        return 'Trying it again'
+      },
+      worker({ call }) {
+        if (broken) throw lost
+        return finish(call, result)
+      },
+    })
+    await ask('go')
+    broken = false
+    await ask('give the file thing another shot')
+    expect(turns.findLast(({ kind }) => kind === 'owner')!.context.jobs[0].status).toContain('stuck')
+    expect(count('worker')).toBe(2)
+  })
+
   it('continues a finished task, then turns it into a repeating Job with the same files', async () => {
     const { ask, advance, turns, db, count } = setup({
       owner: async (message, turn) => {
@@ -556,8 +588,6 @@ describe('one-time tasks', () => {
     })
     expect(followUp.input.jobId).toBe('1')
     await ask('weekly')
-    expect(db.job(1)).toMatchObject({ state: 'finished', schedule: null })
-    await ask('/confirm 1')
     expect(db.job(1)).toMatchObject({ state: 'active', handoff: 'see rows.csv' })
     await advance(4 * 24 * HOUR)
     expect(count('worker')).toBe(3)
@@ -640,7 +670,6 @@ describe('reports', () => {
       },
     })
     await ask('repeat')
-    await ask('/confirm 1')
     expect(db.job(1)).toMatchObject({ failures: 1, handoff: null })
     expect(settle.mock.calls).toEqual([[false]])
   })
@@ -654,8 +683,143 @@ describe('reports', () => {
       },
     })
     await ask('repeat')
-    await ask('/confirm 1')
-    expect(sent).toHaveLength(2)
+    expect(sent).toHaveLength(1)
+  })
+})
+
+describe('quality of the work', () => {
+  const short = { outcome: 'blocked', summary: 'The site needs a browser', handoff: 'tried curl', needs: ['browser'] }
+  const fix = 'Use the browser and cover every listing since the last check'
+
+  it('gives a worker the tools the agent ticks, and only those', async () => {
+    const { ask, turns, db } = setup({
+      owner: async (message, { call }) => {
+        if (message === 'plain') await call('start_task', { task: 'Read a file' })
+        if (message === 'site') await call('schedule_job', { task: 'Watch a site', every: '1h', tools: ['browser'] })
+        if (message === 'slower') await call('change_job', { job: 2, every: '2h' })
+        if (message === 'without') await call('change_job', { job: 2, tools: [] })
+      },
+    })
+    await ask('plain')
+    await ask('site')
+    const [plain, site] = turns.filter((turn) => turn.kind === 'worker')
+    expect(plain.input.tools).toEqual([])
+    expect(plain.input.prompt).not.toContain('Chrome')
+    expect(plain.context.repeats).toBeUndefined()
+    expect(site.input.tools).toEqual(['browser'])
+    expect(site.input.prompt).toContain('Chrome')
+    expect(site.context.repeats).toBe('every hour')
+    await ask('slower')
+    expect(db.job(2)!.tools).toEqual(['browser'])
+    await ask('without')
+    expect(db.job(2)!.tools).toEqual([])
+  })
+
+  it('runs a repeating Job right away when asked, and keeps its schedule', async () => {
+    const { ask, count, db } = setup({
+      owner: async (message, turn) => {
+        if (message === 'repeat') return every('1h')!(message, turn)
+        return turn.call('control_job', { job: 1, action: 'run_now' })
+      },
+    })
+    await ask('repeat')
+    const { due } = db.job(1)!
+    await ask('check now')
+    expect(count('worker')).toBe(2)
+    expect(db.job(1)!.due).toBe(due)
+  })
+
+  it('tells a repeating worker when it last ran', async () => {
+    const { ask, advance, turns } = setup({ owner: every('1h') })
+    await ask('repeat')
+    await advance(HOUR)
+    const runs = turns.filter((turn) => turn.kind === 'worker').map((turn) => turn.context.lastRun)
+    expect(runs).toEqual([undefined, 'Mon 2026-01-05T10:00'])
+  })
+
+  it.each(['start_task', 'schedule_job'])('a review can send %s work back with a note and a tool', async (name) => {
+    const { ask, sent, turns, db } = setup({
+      owner: async (_, { call }) => {
+        await call(name, { task: 'Watch a site', ...(name === 'schedule_job' && { every: '1h' }) })
+        return 'On it'
+      },
+      worker: ({ call, input }) => finish(call, input.tools?.length ? result : short),
+      review: async ({ call, context }) => {
+        if (context.report.outcome !== 'blocked') return `Found: ${context.report.summary}`
+        await call('send_back', { fix, tools: ['browser'] })
+        await call('stay_quiet', {})
+        return 'Sending it back'
+      },
+    })
+    await ask('go')
+    expect(sent).toEqual(['On it', 'Found: Row 11 changed'])
+    const runs = turns.filter((turn) => turn.kind === 'worker')
+    expect(runs).toHaveLength(2)
+    expect(runs[1].context).toMatchObject({ handoff: 'tried curl', fix })
+    expect(db.job(1)).toMatchObject({
+      tools: ['browser'],
+      fix: null,
+      redos: 0,
+      state: name === 'schedule_job' ? 'active' : 'finished',
+    })
+  })
+
+  it('stops sending work back that does not get better', async () => {
+    const refusals: string[] = []
+    const { ask, sent, count } = setup({
+      owner: start,
+      worker: ({ call }) => finish(call, short),
+      review: async ({ call }) => {
+        await call('send_back', { fix }).catch((error: Error) => refusals.push(error.message))
+        return refusals.length ? 'That site is blocking me' : ''
+      },
+    })
+    await ask('go')
+    expect(count('worker')).toBe(3)
+    expect(refusals).toEqual([expect.stringContaining('sent back enough')])
+    expect(sent).toEqual(['On it', 'That site is blocking me'])
+  })
+
+  it('texts what is already worth knowing before the work is done again', async () => {
+    const { ask, sent } = setup({
+      owner: start,
+      worker: ({ call, context }) => finish(call, context.fix ? result : { ...result, summary: 'Found one so far' }),
+      review: async ({ call, context }) => {
+        if (context.report.summary !== result.summary) await call('send_back', { fix })
+        return `Found: ${context.report.summary}`
+      },
+    })
+    await ask('go')
+    expect(sent).toEqual(['On it', 'Found: Found one so far', 'Found: Row 11 changed'])
+  })
+
+  it('checks the first quiet run and any that lacked a tool, and leaves the rest alone', async () => {
+    let needs: string[] | undefined
+    const { ask, advance, sent, count } = setup({
+      owner: every('1h'),
+      worker: ({ call }) => finish(call, { ...quiet, needs }),
+      review: async () => '',
+    })
+    await ask('repeat')
+    expect(count('review')).toBe(1)
+    await advance(HOUR)
+    expect(count('review')).toBe(1)
+    needs = ['browser']
+    await advance(HOUR)
+    expect(count('review')).toBe(2)
+    expect(sent).toHaveLength(1)
+  })
+
+  it('only sends work back while reviewing it', async () => {
+    let refusal = ''
+    const { ask } = setup({
+      owner: async (_, { call }) => {
+        await call('send_back', { fix }).catch((error: Error) => (refusal = error.message))
+        return 'ok'
+      },
+    })
+    await ask('go')
+    expect(refusal).toContain('change_job')
   })
 })
 
@@ -667,7 +831,6 @@ describe('failures', () => {
       worker: ({ call }) => (broken ? '' : finish(call, quiet)),
     })
     await ask('repeat')
-    await ask('/confirm 1')
     const before = sent.length
     await advance(MINUTE - 1)
     expect(count('worker')).toBe(1)
@@ -716,7 +879,6 @@ describe('failures', () => {
       { retryDelaysMs: [] },
     )
     await ask('repeat')
-    await ask('/confirm 1')
     report = { outcome: 'blocked', summary: 'The site needs a login' }
     await advance(HOUR)
     expect(sent.at(-1)).toBe('Found: The site needs a login')
@@ -738,14 +900,16 @@ describe('failures', () => {
     await advance(10 * MINUTE)
     expect(db.job(1)?.state).toBe('failed')
     expect(sent.at(-1)).toBe(
-      "#1 didn't work out: the run ended early. I tried 3 times. /retry 1 tries again.",
+      "#1 didn't work out: the run ended early. I tried 3 times. Want me to try again?",
     )
+    await ask('no')
+    expect(sent.at(-1)).toBe('OK, leaving #1.')
     broken = false
-    await ask('/retry 1')
+    await ask('Yes please.', 'out-2')
     expect(sent.at(-1)).toBe('Found: Row 11 changed')
   })
 
-  it('holds a Job after an uncertain run until the owner retries or skips it', async () => {
+  it('holds a Job after an uncertain run until the owner says yes or no', async () => {
     let uncertain = true
     const { ask, advance, count, sent, turns } = setup({
       owner: every('1h'),
@@ -755,15 +919,15 @@ describe('failures', () => {
       },
     })
     await ask('repeat')
-    await ask('/confirm 1')
-    expect(sent.at(-1)).toContain('/retry 1 runs it again, /skip 1 moves on.')
+    // The worker was lost before the agent had even answered.
+    expect(sent[0]).toContain('Want me to run it again?')
     await advance(5 * HOUR)
     expect(count('worker')).toBe(1)
-    await ask('/skip 1')
+    await ask('nah', 'out-1')
     expect(count('worker')).toBe(2)
     await advance(HOUR)
     uncertain = false
-    await ask('/retry')
+    await ask('yes')
     expect(count('worker')).toBe(3)
     const requests = turns.filter((turn) => turn.kind === 'worker').map((turn) => turn.input.requestId)
     expect(new Set(requests).size).toBe(3)
@@ -783,20 +947,20 @@ describe('failures', () => {
       },
     })
     await ask('first')
-    expect(sent[0]).toContain('/retry')
-    expect(sent[0]).toContain('/skip')
+    expect(sent[0]).toMatch(/say yes/i)
+    expect(sent[0]).not.toContain('/')
     await ask('second')
     expect(sent[1]).toContain("I'm still stuck")
     expect(turns).toHaveLength(1)
     stuck = false
-    await ask('/retry')
+    await ask('yes')
     expect(turns[1].input).toEqual(turns[0].input)
     expect(sent.slice(-2)).toEqual(['answer to first', 'answer to second'])
 
     stuck = true
     await ask('third')
     stuck = false
-    await ask('/skip')
+    await ask('no')
     await ask('fourth')
     expect(turns.at(-1)!.input.threadId).toBeUndefined()
     expect(sent.at(-1)).toBe('answer to fourth')
@@ -834,12 +998,10 @@ describe('settle', () => {
   it('tells the reviewer about news that is still waiting for the morning', async () => {
     const { ask, advance, turns, sent } = setup({ owner: every('1h') }, { at: '2026-01-05T04:30Z' }) // 11:30 PM
     await ask('watch it')
-    await ask('/confirm 1')
     await advance(HOUR)
     await advance(HOUR)
     const told = turns.filter(({ kind }) => kind === 'review').map(({ context }) => context.lastTold)
     expect(told).toEqual([undefined, 'Found: Row 11 changed', 'Found: Row 11 changed'])
-    expect(turns.findLast(({ kind }) => kind === 'review')!.context.status).toBe('confirmed and running, every hour')
     await ask('/pause 1')
     expect(sent.at(-1)).toContain('dropped the news')
   })
@@ -870,8 +1032,7 @@ describe('settle', () => {
       },
     })
     await ask('watch it')
-    await ask('/confirm 1')
-    await vi.waitFor(() => expect(sent.at(-1)).toMatch(/lost track of #1/))
+    expect(sent[0]).toMatch(/lost track of #1/)
     fail = false
     await ask('/pause 1')
     await ask('/resume 1')
@@ -888,7 +1049,6 @@ describe('settle', () => {
       },
     })
     await ask('watch it')
-    await ask('/confirm 1')
     await vi.waitFor(() => expect(sent.at(-1)).toMatch(/cut off/))
     await ask('/stop 1')
     await ask('hello')
@@ -919,7 +1079,6 @@ describe('settle', () => {
       review: () => (blank ? '' : 'Row 11 changed'),
     })
     await ask('watch it')
-    await ask('/confirm 1')
     blank = false
     await advance(MINUTE)
     expect(sent.at(-1)).toBe('Row 11 changed')
@@ -937,12 +1096,10 @@ describe('settle', () => {
         return finish(call, result).catch(() => 'late')
       },
     })
-    await ask('watch it')
-    say('/confirm 1')
+    say('watch it')
     await vi.waitFor(() => expect(count('worker')).toBe(1))
     say('columns')
-    await vi.waitFor(() => expect(sent.at(-1)).toMatch(/Check the columns/))
-    say('/confirm 1')
+    await vi.waitFor(() => expect(sent).toHaveLength(2))
     worker.release()
     await app.drain()
     expect(count('worker')).toBe(2)
@@ -952,7 +1109,7 @@ describe('settle', () => {
   it('does not ask again after a new sign-in when the turn already did something', () => {
     const { db } = setup()
     db.exec("INSERT INTO turns(id,kind,body,status,input) VALUES (1,'owner','a','running','{}'),(2,'owner','b','running','{}')")
-    db.exec("INSERT INTO actions(turn,call,receipt,note,told) VALUES (1,'x','y','z',0)")
+    db.exec("INSERT INTO actions(turn,call,receipt,note) VALUES (1,'x','y','z')")
     db.newSignIn()
     expect(db.rows('SELECT status FROM turns ORDER BY id')).toEqual([{ status: 'running' }, { status: 'queued' }])
   })
@@ -1014,8 +1171,7 @@ describe('settle', () => {
         return { settle }
       },
     })
-    await ask('repeat')
-    say('/confirm 1')
+    say('repeat')
     await vi.waitFor(() => expect(settle).toHaveBeenCalled())
     say('/pause 1')
     say('/resume 1')
@@ -1067,11 +1223,10 @@ describe('quiet hours', () => {
       { at: night },
     )
     await ask('repeat')
-    await ask('/confirm 1')
     await ask('hi')
-    expect(sent.slice(1)).toEqual(['#1 is on, every day. Starting now.', 'Hey'])
+    expect(sent).toEqual(['#1 is on, every day. Starting now.', 'Hey'])
     await advance(7 * HOUR - 1)
-    expect(sent).toHaveLength(3)
+    expect(sent).toHaveLength(2)
     await advance(1)
     expect(sent.at(-1)).toBe('Found: Row 11 changed')
   })
@@ -1079,7 +1234,6 @@ describe('quiet hours', () => {
   it('drops held news when the Job is stopped', async () => {
     const { ask, advance, sent } = setup({ owner: every('24h') }, { at: night })
     await ask('repeat')
-    await ask('/confirm 1')
     await ask('/stop 1')
     await advance(8 * HOUR)
     expect(sent.at(-1)).toBe('Stopped #1.')
@@ -1088,7 +1242,6 @@ describe('quiet hours', () => {
   it('lets an urgent Job through', async () => {
     const { ask, sent } = setup({ owner: every('24h', { urgent: true }) }, { at: night })
     await ask('repeat')
-    await ask('/confirm 1')
     expect(sent.at(-1)).toBe('Found: Row 11 changed')
   })
 })
@@ -1104,11 +1257,11 @@ describe('restart', () => {
       {},
       new Store(path),
     )
-    await before.ask('repeat')
-    before.say('/confirm 1')
+    before.say('repeat')
+    await vi.waitFor(() => expect(before.count('worker')).toBe(1))
     before.say('hello')
     before.say('and another thing')
-    await vi.waitFor(() => expect(before.count('worker') + before.count('owner')).toBe(3))
+    await vi.waitFor(() => expect(before.count('owner')).toBe(2))
     // A crash leaves the first process without a chance to write anything more.
     cleanup.splice(1, 1, () => before.db.close())
 
@@ -1154,25 +1307,28 @@ describe('restart', () => {
     old.exec(`CREATE TABLE jobs (
         id INTEGER PRIMARY KEY, objective TEXT NOT NULL, state TEXT NOT NULL,
         revision INTEGER NOT NULL DEFAULT 1, interval_s INTEGER, due INTEGER NOT NULL, handoff TEXT);
-      INSERT INTO jobs(objective,state,interval_s,due) VALUES ('a','failed',3600,5),('b','finished',NULL,5);`)
+      INSERT INTO jobs(objective,state,interval_s,due) VALUES ('a','failed',3600,5),('b','finished',NULL,5),('c','proposed',60,5);`)
     old.close()
     new Store(path).close()
     const store = new Store(path)
     expect(store.jobs('1')).toMatchObject([
       { state: 'paused', schedule: { every: 3600 } },
       { state: 'finished', schedule: null },
+      { state: 'stopped', schedule: { every: 60 } },
     ])
-    store.exec('PRAGMA user_version = 99')
     store.close()
+    const newer = new DatabaseSync(path)
+    newer.exec('PRAGMA user_version = 99')
+    newer.close()
     expect(() => new Store(path)).toThrow('newer Dashes')
   })
 })
 
-it('rehearses the demo from proposal to a quiet second run', async () => {
+it('rehearses the demo from a request to a quiet second run', async () => {
   const lines: string[] = []
   await demo((line) => lines.push(line))
   const text = lines.join('\n')
-  expect(text).toContain('New job #1, every minute')
+  expect(text).toContain("I'll compare them every minute")
   expect(text.indexOf("It's running")).toBeLessThan(text.indexOf('All three sample rows match'))
   expect(text).toContain('Wake 2 for Job #1')
   expect(lines.at(-1)).toBe('Dashes   Stopped #1.')

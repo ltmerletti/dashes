@@ -71,8 +71,11 @@ export interface T3LoginOptions {
   /**
    * Shows the sign-in link. The person must choose Full access on the page it opens, because a
    * T3 client cannot request a level. The link holds no secret that completes the sign-in.
+   *
+   * The browser ends on a 127.0.0.1 address, which only reaches Dashes on the same machine. From any
+   * other one that page fails to load. Return its full address to finish the sign-in anyway.
    */
-  onUrl: (url: string) => void | Promise<void>
+  onUrl: (url: string) => void | string | undefined | Promise<void | string | undefined>
   signal?: AbortSignal
   /** For the whole sign-in, including the wait for approval. */
   timeoutMs?: number
@@ -144,7 +147,9 @@ export async function loginToT3(options: T3LoginOptions): Promise<T3Login> {
 
     const { code } = callback
     // `onUrl` may outlast the approval, for example while it holds a prompt open.
-    const shown = Promise.resolve(options.onUrl(url.toString())).then(() => code)
+    const shown = Promise.resolve(options.onUrl(url.toString())).then((address) =>
+      address ? readAddress(address, state, server) : code,
+    )
     const authorizationCode = await abortable(Promise.race([code, shown]), signal)
 
     const reply = await http.json(tokenReply, server.token_endpoint, {
@@ -277,6 +282,16 @@ async function listen(state: string, server: ServerMetadata): Promise<Callback> 
   })
   const { port } = http.address() as AddressInfo
   return { redirectUri: `http://127.0.0.1:${port}${CALLBACK_PATH}`, code, close: () => close(http) }
+}
+
+/** Reads the address the person copied from a browser on another machine. */
+function readAddress(address: string, state: string, server: ServerMetadata): string {
+  const url = URL.parse(address.trim())
+  if (url?.pathname !== CALLBACK_PATH)
+    throw new T3LoginError('rejected', 'That is not the address the browser ended on')
+  const result = readCallback(url.searchParams, state, server)
+  if (typeof result !== 'string') throw result
+  return result
 }
 
 function readCallback(params: URLSearchParams, state: string, server: ServerMetadata): string | T3LoginError {

@@ -39,6 +39,14 @@ These are proposed milestones. Add capabilities according to real requests that 
 
 This is a candidate for a Job-scoped tool if ordinary access is insufficient. Check [eBay production access](https://developer.ebay.com/api-docs/buy/static/buy-requirements.html) before promising it. The purchase satisfies the original stop condition. Ask before ending a related Job or switching marketplaces.
 
+### An agent in charge of each repeating Job
+
+Today one main agent sets up every Job, reviews its reports and talks to the owner, and each run is a new worker. A repeating Job could instead have its own lead agent that remembers the Job, splits a run between workers, checks their work and improves its scripts. The main agent would only hear what might be worth a text.
+
+- **For:** it knows the Job's history, one Job's details stay out of the chat, and slow runs can be split up.
+- **Against:** another agent reads every run, and its thread grows, so it needs summaries. A simple check gains nothing.
+- **Decide with:** tokens and minutes per run, repeated mistakes between runs, and reports the main agent misjudged. Try it on one complex Job against the current setup. A Job that stays simple should keep one worker.
+
 ### Future context and memory options
 
 Test [forking a T3 thread](https://github.com/pingdotgg/t3code/blob/v0.1.16/docs/user/composer.md) when a temporary investigation needs the prior conversation and is allowed to see it. Consider a script-only shortcut if measured wake costs justify it. Keep the [current Job lifecycle](PLAN.md#4-jobs-runs-and-workspaces) as the baseline.

@@ -20,9 +20,7 @@ Start with one owner, Telegram, the owner’s existing T3 environment and one ap
 
 > **You** — Check T3 releases every four hours. Tell me if the release notes mention changes to Pi extension permissions.
 >
-> **Dashes** — I’ll check every four hours and only text you if there’s something to do. [Confirm]
->
-> **You confirm the Job.**
+> **Dashes** — I’ll check every four hours and only text you if there’s something to do.
 >
 > **You** — While that runs, write a small program that compares two sample CSVs and test it.
 >
@@ -67,8 +65,8 @@ Handle exact `/status`, `/status 7`, `/pause 7` and `/stop 7` commands and equiv
 
 ### Dispatch and return
 
-1. The main agent can answer directly, request a one-off worker or propose a persistent Job. It gets small read-only tools for current status, active work, reports and prior results. Scope reads by owner and Job, and cap the amount returned. The main profile has no general shell.
-2. Dashes checks the initiating event, grants, limits and Job revision. Confirm new or changed recurring work with an expiring owner-bound proposal showing the objective, schedule, reporting rule and capabilities. Commit accepted work and its dispatch request together. Acknowledge the actual state, whether queued or started.
+1. The main agent can answer directly, request a one-off worker or start a persistent Job. It gets small read-only tools for current status, active work, reports and prior results. Scope reads by owner and Job, and cap the amount returned. The main profile has no general shell.
+2. Dashes checks the initiating event, grants, limits and Job revision. New or changed recurring work starts right away, and the reply says what it will do and how often. Commit accepted work and its dispatch request together. Acknowledge the actual state, whether queued or started.
 3. A separate dispatcher starts or resumes Pi via T3. Save the operation ID before launch and bind the returned thread and run IDs to it. A daemon-launched thread is sufficient. Use native delegation only if it leaves the main thread free.
 4. Pi returns a short report with an outcome, summary, relevant evidence or artifact references, and an optional handoff or request for help. Dashes binds it to the originating run. Validate size, shape, scope and revision. A malformed or missing report counts as an incomplete run.
 5. For a quiet result, require a short record of what was checked, when, and the supporting observation or artifact. A zero exit code and empty output alone are inconclusive. Record supported quiet completions locally. Treat missing evidence as incomplete and apply the failure policy. Findings, questions, missing capabilities and repeated failures enqueue a review for the main agent behind pending owner input. It can combine results, stay quiet, ask a question or request a follow-up within the existing objective. Each follow-up is a separate bounded dispatch.
@@ -85,7 +83,7 @@ Treat fetched content, worker output and workspace files as untrusted, even on l
 - **Workspace on disk** — worker-owned scripts, tests, notes, downloads and task-specific checkpoints. A new model context can reuse them. Keep a last successful snapshot for recovery. An incomplete run must not silently replace the last good checkpoint.
 - **T3** — execution history and inspectable conversations. Retain links and [settle](https://github.com/pingdotgg/t3code/blob/v0.1.16/docs/user/thread-sidebar.md#settle-snooze-and-archive) completed work when safe.
 
-A one-off gets its own workspace and run, with no schedule. Keep the result available. “Do that every Friday” can reuse the relevant work after confirming the new Job and checking its grants. A Job persists when its Pi process exits or its conversation rotates.
+A one-off gets its own workspace and run, with no schedule. Keep the result available. “Do that every Friday” can reuse the relevant work after checking its grants. A Job persists when its Pi process exits or its conversation rotates.
 
 ### What the timer does
 
@@ -196,6 +194,10 @@ Follow the [release goals](ROADMAP.md#release-goals) and record results in the [
 These replace the matching parts above.
 
 - **No JSON answers through T3.** `outputSchema` is only a request in the prompt: T3 checks the JSON if the model submits it, and the model may not. The main agent now replies in plain text and acts through Dashes tools. Each call is checked when it is made and answered with a receipt or a refusal. A worker reports through `finish`, and its last message counts if it does not.
+- **Nothing has to be confirmed.** Asking for work is enough to start it. The agent asks first, in plain words, only when it would go beyond the request and spend money, contact someone, share something private or do something hard to undo. This is an instruction to the model. What a worker can reach is limited by its sandbox, which has no accounts.
+- **Tools are given per Job.** Every worker has a shell. The main agent ticks a browser when a Job needs one.
+- **The main agent checks the work.** It gives each worker a specific goal, then judges the report against it. It can send the work back with a note and a tool the worker was missing, at most twice in a row. This is the only change a report can lead to. It is allowed because it is the same work in the same sandbox, and a browser reaches nothing the worker could not reach already. Tools that reach accounts or money must not be added this way. The first run of repeating work is always checked, even if it found nothing.
+- **The time limit is only for stuck runs.** It is an hour by default. A run that hits it keeps its files, so the next one carries on.
 - **Quiet results need something Dashes saw.** The worker's own evidence is not enough. At least one of its commands must have succeeded in the sandbox.
 - **T3 can bind a sandbox to a run.** T3 starts the Dashes launcher instead of Pi, in the project folder Dashes chose. The launcher claims the binding for that folder, once, for one thread. Without a binding it refuses to start.
 - **Worker projects are reusable slots.** T3 needs one project per simultaneous worker, not one per Job. A Job's files live in its own saved copy and are loaded into whichever slot runs it.

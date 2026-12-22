@@ -162,7 +162,7 @@ def chat(c):
 
 
 def parts(c):
-    """What runs where. Everything inside the outer box is on your computer."""
+    """What runs where. Everything inside the outer box is on your server."""
 
     def part(x, y, w, h, name, about, mark=None):
         lines = "".join(text(x + 18, y + 54 + i * 22, item, 15, c["soft"]) for i, item in enumerate(about))
@@ -174,7 +174,7 @@ def parts(c):
     ink, green = c["soft"], c["green"]
     return (
         box(170, 1, 606, 398, "none", c["rim"], 14)
-        + text(190, 32, "Your computer", 15, c["soft"], 600)
+        + text(190, 32, "Your server", 15, c["soft"], 600)
         + part(4, 62, 120, 88, "You", ["Telegram or", "a terminal"])
         + part(190, 62, 190, 316, "Dashes", [])
         + "".join(
@@ -196,7 +196,7 @@ def parts(c):
         + label(450, 324, "commands")
         + arrow(760, 334, 832, 334, green, True)
         + label(802, 324, "filter")
-    ), 960, 400, "What runs where. You text Dashes from Telegram or a terminal. On your computer, Dashes saves messages, runs the timers, sends the texts and starts containers. It passes your messages to the main agent, which runs in T3 Code and hands out the tasks. Each task goes to a worker, a separate agent in T3 Code that does that task and sends back a report. It runs each worker's commands in a new Docker container, which can reach the public web on ports 80 and 443 through a filter."
+    ), 960, 400, "What runs where. You text Dashes from Telegram or a terminal. On your server, Dashes saves messages, runs the timers, sends the texts and starts containers. It passes your messages to the main agent, which runs in T3 Code and hands out the tasks. Each task goes to a worker, a separate agent in T3 Code that does that task and sends back a report. It runs each worker's commands in a new Docker container, which can reach the public web on ports 80 and 443 through a filter."
 
 
 if __name__ == "__main__":

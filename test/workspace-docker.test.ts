@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, test, vi } from 'vitest'
 import { dockerCli } from '../src/workspace/docker-cli.js'
 import { DockerWorkspace, type WorkspaceRun } from '../src/workspace/docker-workspace.js'
+import { browserLimits } from '../src/service.js'
 import { egressProxySource } from '../src/workspace/egress-proxy.js'
 
 const enabled = process.env.DASHES_DOCKER_SMOKE === '1'
@@ -581,6 +582,33 @@ print("proxy-self-checks-ok")
     } finally {
       await run.cancel()
       await cli(['stop', '-t', '1', probe], limits)
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
+  test.runIf(process.env.DASHES_BROWSER_IMAGE)('a browser runs page scripts and stays behind the filter', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'dashes-browser-'))
+    const image = process.env.DASHES_BROWSER_IMAGE
+    const options = { stateDir, ...dockerOptions(), image, memoryMb: 2048, ...browserLimits }
+    const run = await new DockerWorkspace(options).open('browser')
+    try {
+      await write(run, 'index.html', '<title>Shop</title><a href="/item/1"></a><script>document.links[0].textContent = "Pi " + 2 * 2</script>')
+      const serve = 'python3 -m http.server 8080 --bind 127.0.0.1 >/dev/null 2>&1 & trap "kill $!" EXIT; sleep 1; '
+      const page = await shell(run, serve + 'browse http://127.0.0.1:8080/')
+      expect(page).toContain('Shop\nhttp://127.0.0.1:8080/ (HTTP 200)')
+      expect(page).toContain('Pi 4 | http://127.0.0.1:8080/item/1')
+      const script = 'const { open, visit, read } = require("browser"); open().then(async ({ browser, page }) => { await visit(page, "http://127.0.0.1:8080/"); console.log((await read(page)).title); await browser.close() })'
+      expect(await shell(run, `${serve}node -e '${script}'`)).toBe('Shop')
+      // An error page counts as a failed command, so it can never prove a quiet report.
+      expect((await run.execute({ op: 'shell', command: serve + 'browse http://127.0.0.1:8080/none' })).exitCode).toBe(1)
+      for (const url of ['http://192.168.1.1/', 'http://169.254.169.254/', 'http://host.docker.internal/']) {
+        const refused = await run.execute({ op: 'shell', command: `browse ${url}` })
+        expect(refused.exitCode).toBe(1)
+        // Chromium skips the proxy for link-local addresses, and the container has no route to them.
+        expect(refused.stdout + refused.stderr).toMatch(/dashes-proxy: destination|ERR_ADDRESS_UNREACHABLE/)
+      }
+    } finally {
+      await run.cancel()
       await rm(stateDir, { recursive: true, force: true })
     }
   }, 60_000)

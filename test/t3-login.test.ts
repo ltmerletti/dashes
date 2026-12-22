@@ -85,19 +85,24 @@ class FakeOAuth {
     }
   }
 
-  /** Acts as the browser after a decision. `change` edits what T3 would send back. */
-  approve(change: (params: URLSearchParams) => void = () => undefined) {
+  /** The address T3 sends the browser to after a decision. `change` edits it. */
+  decide(link: string, change: (params: URLSearchParams) => void = () => undefined) {
+    const url = new URL(link)
+    this.challenge = url.searchParams.get('code_challenge')!
+    const back = new URL(url.searchParams.get('redirect_uri')!)
+    back.search = new URLSearchParams({
+      code: CODE,
+      state: url.searchParams.get('state')!,
+      iss: this.origin,
+    }).toString()
+    change(back.searchParams)
+    return back
+  }
+
+  /** Acts as a browser on the same machine. */
+  approve(change?: (params: URLSearchParams) => void) {
     return async (link: string) => {
-      const url = new URL(link)
-      this.challenge = url.searchParams.get('code_challenge')!
-      const back = new URL(url.searchParams.get('redirect_uri')!)
-      back.search = new URLSearchParams({
-        code: CODE,
-        state: url.searchParams.get('state')!,
-        iss: this.origin,
-      }).toString()
-      change(back.searchParams)
-      await fetch(back)
+      await fetch(this.decide(link, change))
     }
   }
 }
@@ -169,6 +174,18 @@ describe('T3 sign-in', () => {
     const { oauth, endpoint } = await setup()
     oauth.scope = scope
     expect((await loginToT3({ endpoint, onUrl: oauth.approve() })).access).toBe(access)
+  })
+
+  it('finishes from an address copied out of a browser on another machine', async () => {
+    const { oauth, endpoint } = await setup()
+    expect((await loginToT3({ endpoint, onUrl: (url) => ` ${oauth.decide(url)}\n` })).token).toBe(TOKEN)
+    const forged = await failure(oauth, {
+      endpoint,
+      onUrl: (url) => oauth.decide(url, (params) => params.set('state', 'other')).href,
+    })
+    expect(forged.code).toBe('state_mismatch')
+    const junk = await failure(oauth, { endpoint, onUrl: () => 'not an address' })
+    expect(junk.code).toBe('rejected')
   })
 
   it('does not wait for a prompt that stays open', async () => {

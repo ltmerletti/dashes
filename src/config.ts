@@ -35,10 +35,13 @@ export const settings = z.strictObject({
   quietHours: z.strictObject({ start: clock, end: clock }).nullable().default({ start: '00:00', end: '08:00' }),
   sandbox: z.strictObject({
     image: id,
+    browserImage: id.default('dashes-browser:dev'),
     dockerBinary: path,
     dockerSocket: path,
-    minutes: z.int().min(1).max(30).default(15),
+    /** Stops a run that is stuck. Ordinary work should end long before this. */
+    minutes: z.int().min(1).max(480).default(60),
     memoryMb: z.int().min(128).max(8192).default(512),
+    browserMemoryMb: z.int().min(512).max(8192).default(2048),
   }),
 })
 export type Settings = z.infer<typeof settings>

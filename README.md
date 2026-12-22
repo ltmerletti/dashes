@@ -6,18 +6,25 @@ Dashes is a self-hosted assistant you text over Telegram or in a terminal. It gi
 
 Each task goes to a separate agent, so you can keep texting while it works. A task can run once or repeat on a schedule. Repeating jobs keep their files between runs and only text you when they have something to report.
 
+Dashes, T3 Code and the agents all run on a server that stays on, so jobs keep going when your laptop is closed. You text it from your phone and open T3 over [Tailscale](https://tailscale.com).
+
 ## Setup
 
-You need Node 22.18, T3 Code 0.1.17, Pi 1.10 and Docker 27.1, or newer. So far it has only been run on macOS.
+Install Dashes on the server that runs T3 Code. You need Node 22.18, T3 Code 0.1.17, Pi 1.10 and Docker 27.1, or newer. The tests pass on Linux, but the whole thing has only been run on macOS so far.
 
 ```sh
 npx --yes pnpm@10.34.9 install --frozen-lockfile
 npm run build
 docker build -t dashes-worker:dev -f sandbox/worker.Dockerfile sandbox
+docker build -t dashes-browser:dev -f sandbox/browser.Dockerfile sandbox
 node dist/cli.js setup
 ```
 
-Setup prints a sign-in link. Open it, choose **Full access** and approve. Then add a Pi provider in T3's settings with the path that setup prints. The sign-in lasts 30 days.
+Setup asks for T3's address. Give it the Tailscale one, like `https://server.your-tailnet.ts.net/mcp`. T3 has that address if you started it with `t3 serve --tailscale-serve`.
+
+Then it prints a sign-in link. Open it on your laptop, choose **Full access** and approve. The browser ends on a page that won't load, because it's trying to reach Dashes on your laptop. Copy that page's address and paste it into setup. The sign-in lasts 30 days.
+
+Last, add a Pi provider in T3's settings with the path that setup prints.
 
 To chat in the terminal:
 
@@ -25,7 +32,7 @@ To chat in the terminal:
 node dist/cli.js chat
 ```
 
-To use Telegram, create a bot with @BotFather, then:
+To use Telegram, create a bot with @BotFather, then run these. Dashes only answers while `run` is going, so start it with systemd or in tmux.
 
 ```sh
 node dist/cli.js pair
@@ -36,10 +43,13 @@ node dist/cli.js run
 
 ## Commands
 
+You can say all of this in your own words. "Make it every two hours" or "stop looking" works, and repeating jobs start as soon as you ask. If something fails, Dashes asks if you want it to try again and you can answer yes or no. If it wants to do something you didn't ask for that would cost money, contact someone or be hard to undo, it asks you first.
+
+The commands are there for when you want an answer without waiting for the agent.
+
 | Command | |
 | :--- | :--- |
 | `/status` | List jobs. `/status 3` shows job 3. |
-| `/confirm 3` | Start a repeating job, or accept a change to it |
 | `/pause 3`, `/resume 3`, `/stop 3` | Control a job |
 | `/retry`, `/skip` | Retry or drop something that got stuck |
 | `/help` | List the commands |
@@ -50,15 +60,17 @@ Quiet hours, the model and the time limit are set in `~/.local/state/dashes/conf
 
 ## How it works
 
-<img src="docs/assets/parts.svg" width="100%" alt="What runs where. You text Dashes from Telegram or a terminal. On your computer, Dashes saves messages, runs the timers, sends the texts and starts containers. It passes your messages to the main agent, which runs in T3 Code and hands out the tasks. Each task goes to a worker, a separate agent in T3 Code that does that task and sends back a report. It runs each worker&#x27;s commands in a new Docker container, which can reach the public web on ports 80 and 443 through a filter.">
+<img src="docs/assets/parts.svg" width="100%" alt="What runs where. You text Dashes from Telegram or a terminal. On your server, Dashes saves messages, runs the timers, sends the texts and starts containers. It passes your messages to the main agent, which runs in T3 Code and hands out the tasks. Each task goes to a worker, a separate agent in T3 Code that does that task and sends back a report. It runs each worker&#x27;s commands in a new Docker container, which can reach the public web on ports 80 and 443 through a filter.">
 
 You text with the main agent. When you give it a task, it starts a second agent, called a worker, to do it. The worker sends back a report when it's done, and the main agent reads it and decides whether to text you.
 
-Repeating jobs work the same way, but on a timer. Dashes keeps the schedule itself and starts a new worker each time a job is due, with the files and notes from the last run. No agent runs in between. If your computer was off, the job runs once when Dashes is back.
+The main agent gives each worker one goal and the tools for it. Every worker has a shell, Python and Node, and some also get Chrome, for sites like Facebook Marketplace that need it. If the report falls short of the goal, the main agent sends the work back with a note on what's missing. A request with unrelated parts goes to several workers.
+
+Repeating jobs work the same way, but on a timer. Dashes keeps the schedule itself and starts a new worker each time a job is due, with the files and notes from the last run. No agent runs in between. If the server was off, the job runs once when Dashes is back.
 
 Messages, jobs, schedules and reports are stored in SQLite, so everything picks up again after a crash or restart.
 
-Pi runs on your computer, but a worker's shell commands run in its container. The container has that job's files and access to the public web. It can't reach your files, your local network or other jobs. It can upload anything it has, so don't put passwords in a task.
+Pi runs on the server, but a worker's shell commands run in its container. The container has that job's files and access to the public web. It can't reach the server's files, your local network or other jobs. It can upload anything it has, so don't put passwords in a task.
 
 There is no spending limit yet. That and other planned work is in the [roadmap](ROADMAP.md).
 

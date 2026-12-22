@@ -37,12 +37,17 @@ export interface ToolSpec {
  */
 export type ToolHandler = (name: string, args: unknown) => Promise<string>
 
+/** Extras a Job can be given on top of a shell. */
+export type WorkerTool = 'browser'
+
 export interface TurnInput {
   role: 'main' | 'worker'
   requestId: string
   prompt: string
   threadId?: string
   jobId?: string
+  /** For a worker. */
+  tools?: WorkerTool[]
 }
 
 /** What Dashes itself saw a worker do in its sandbox. The worker cannot edit this. */

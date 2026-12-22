@@ -9,6 +9,7 @@ export async function demo(log: (line: string) => void = console.log) {
   let updates = 0
   let deliveries = 0
   let wakes = 0
+  const on = Promise.withResolvers<void>()
   const busy = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const chat = Promise.withResolvers<void>()
@@ -16,6 +17,7 @@ export async function demo(log: (line: string) => void = console.log) {
     async receive() {},
     async send(text) {
       log('Dashes   ' + text.replaceAll('\n', '\n         '))
+      if (text.startsWith("I'll compare")) on.resolve()
       if (text.startsWith("It's running")) chat.resolve()
       return { messageId: String(++deliveries) }
     },
@@ -25,6 +27,7 @@ export async function demo(log: (line: string) => void = console.log) {
       const main = { runId: input.requestId, threadId: 'main' }
       if (input.role === 'worker') {
         const wake = ++wakes
+        await on.promise
         log(`Worker   Wake ${wake} for Job #${input.jobId}`)
         if (wake === 1) {
           busy.resolve()
@@ -46,7 +49,7 @@ export async function demo(log: (line: string) => void = console.log) {
         task: 'Compare the sample CSV files and report differences.',
         every: '1m',
       })
-      return { ...main, text: '' }
+      return { ...main, text: "I'll compare them every minute and text you if anything changes." }
     },
   }
   const app = new Coordinator(store, runtime, channel, {
@@ -61,8 +64,6 @@ export async function demo(log: (line: string) => void = console.log) {
   try {
     log('Offline rehearsal · simulated Pi, Telegram and clock · real SQLite coordinator')
     ask('Compare the two sample CSV files every minute.')
-    await app.drain()
-    ask('/confirm 1')
     await busy.promise
     ask('How is the comparison going?')
     await chat.promise
@@ -72,9 +73,10 @@ export async function demo(log: (line: string) => void = console.log) {
     app.tick()
     await app.drain()
     log('Clock    One minute later. No change, so the second report stayed local.')
-    ask('/stop 1')
+    ask('stop')
     await app.drain()
   } finally {
+    on.resolve()
     release.resolve()
     await app.stop()
     store.close()

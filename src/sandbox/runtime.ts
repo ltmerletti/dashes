@@ -24,6 +24,8 @@ export interface SandboxOptions {
   mainTools: ToolSpec[]
   workerTools: ToolSpec[]
   workspace: Pick<DockerWorkspace, 'open'>
+  /** For Jobs that have the browser tool. Shares its saved files with `workspace`. */
+  browserWorkspace: Pick<DockerWorkspace, 'open'>
 }
 
 /** A worker run that is certainly over, because its sandbox is gone. Retrying it is safe. */
@@ -100,7 +102,8 @@ export class SandboxRuntime implements AgentRuntime {
   }
 
   private async runWorker(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult> {
-    const { home, slots, workerTools, workspace } = this.options
+    const { home, slots, workerTools } = this.options
+    const workspace = input.tools?.includes('browser') ? this.options.browserWorkspace : this.options.workspace
     const jobId = input.jobId
     if (!jobId) throw new Error('A worker needs a Job')
     const slot = slots.find((candidate) => ![...this.leases.values()].includes(candidate))
@@ -127,10 +130,22 @@ export class SandboxRuntime implements AgentRuntime {
     }
 
     try {
-      const run = await workspace.open(`job-${jobId}`, signal)
+      signal.throwIfAborted()
+      const life = new AbortController()
+      let save: (() => Promise<void>) | undefined
+      const over = () => {
+        // Out of time is the one ending where the files are still wanted. The next run carries on from them.
+        if (save && (signal.reason as Error | undefined)?.name === 'TimeoutError') return void save().catch(stop)
+        life.abort(signal.reason)
+        stop()
+      }
+      signal.addEventListener('abort', over, { once: true })
+      cleanup.push(() => signal.removeEventListener('abort', over))
+      const run = await workspace.open(`job-${jobId}`, life.signal)
       cleanup.push(() => run.cancel())
-      const activity = { commands: 0, failedCommands: 0 }
-      const pipe = await bindPiWorkspace(observed(run, activity))
+      const { watched, activity, keep } = observed(run)
+      save = keep
+      const pipe = await bindPiWorkspace(watched)
       cleanup.push(() => pipe.close())
       const directory = await mkdtemp('/tmp/dashes-tools-')
       cleanup.push(() => rm(directory, { recursive: true, force: true }))
@@ -145,11 +160,9 @@ export class SandboxRuntime implements AgentRuntime {
       cleanup.push(() => binding.remove())
 
       // Also stop the agent when its sandbox expires.
-      for (const source of [signal, run.signal]) {
-        source.addEventListener('abort', stop, { once: true })
-        cleanup.push(() => source.removeEventListener('abort', stop))
-        if (source.aborted) stop()
-      }
+      run.signal.addEventListener('abort', stop, { once: true })
+      cleanup.push(() => run.signal.removeEventListener('abort', stop))
+      if (run.signal.aborted) stop()
       launched = true
       const result = await this.inner.run(input, stopped.signal)
       if (binding.thread() !== result.threadId)
@@ -173,15 +186,21 @@ export class SandboxRuntime implements AgentRuntime {
   }
 }
 
-function observed(run: WorkspaceRun, activity: { commands: number; failedCommands: number }): WorkspaceRun {
+/** Counts what the worker does, and can shut the door before its files are saved. */
+function observed(run: WorkspaceRun) {
+  const activity = { commands: 0, failedCommands: 0 }
+  let closed = false
   // Pi may call several tools at once, and a sandbox runs one at a time.
   let last: Promise<unknown> = Promise.resolve()
-  return {
+  const watched: WorkspaceRun = {
     signal: run.signal,
     checkpoint: () => run.checkpoint(),
     cancel: () => run.cancel(),
     async execute(operation, signal) {
-      const next = last.then(() => run.execute(operation, signal))
+      const next = last.then(() => {
+        if (closed) throw new Error('This run is over.')
+        return run.execute(operation, signal)
+      })
       last = next.catch(() => undefined)
       const result = await next
       if (operation.op === 'shell') {
@@ -191,4 +210,11 @@ function observed(run: WorkspaceRun, activity: { commands: number; failedCommand
       return result
     },
   }
+  /** Lets the current command end, then saves the files. */
+  const keep = async () => {
+    closed = true
+    await last
+    await run.checkpoint()
+  }
+  return { watched, activity, keep }
 }

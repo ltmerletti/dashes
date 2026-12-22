@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { ToolSpec, TurnInput } from '../src/contracts.js'
 import { type Binding, claimBinding, publishBinding, resetBindings } from '../src/sandbox/bindings.js'
 import { extensionPath, installLauncher, planLaunch } from '../src/sandbox/launcher.js'
-import { SandboxRuntime, type AgentStarter } from '../src/sandbox/runtime.js'
+import { SandboxRuntime, type AgentStarter, type SandboxOptions } from '../src/sandbox/runtime.js'
 import { callTool, serveTools } from '../src/sandbox/tool-socket.js'
 import { T3Detach } from '../src/t3/index.js'
 import { callPiWorkspace } from '../src/workspace/pi-binding.js'
@@ -129,7 +129,30 @@ test('tool calls return receipts and readable refusals', async () => {
 })
 
 function harness(inner: AgentStarter['run']) {
-  const runs: Array<{ job: string; checkpoint: ReturnType<typeof vi.fn>; cancel: ReturnType<typeof vi.fn> }> = []
+  const runs: Array<{
+    job: string
+    image: string
+    checkpoint: ReturnType<typeof vi.fn>
+    cancel: ReturnType<typeof vi.fn>
+  }> = []
+  const sandbox = (image: string): SandboxOptions['workspace'] => ({
+    async open(job) {
+      const aborter = new AbortController()
+      const checkpoint = vi.fn(async () => aborter.abort())
+      const cancel = vi.fn(async () => aborter.abort())
+      runs.push({ job, image, checkpoint, cancel })
+      return {
+        signal: aborter.signal,
+        checkpoint,
+        cancel,
+        execute: async (op) => ({
+          exitCode: op.op === 'shell' && op.command === 'false' ? 1 : 0,
+          stdout: job,
+          stderr: '',
+        }),
+      } satisfies WorkspaceRun
+    },
+  })
   const runtime = new SandboxRuntime(
     { run: inner },
     {
@@ -141,24 +164,8 @@ function harness(inner: AgentStarter['run']) {
       ],
       mainTools: [spec('start_task')],
       workerTools: [spec('finish')],
-      workspace: {
-        async open(job) {
-          const aborter = new AbortController()
-          const checkpoint = vi.fn(async () => undefined)
-          const cancel = vi.fn(async () => aborter.abort())
-          runs.push({ job, checkpoint, cancel })
-          return {
-            signal: aborter.signal,
-            checkpoint,
-            cancel,
-            execute: async (op) => ({
-              exitCode: op.op === 'shell' && op.command === 'false' ? 1 : 0,
-              stdout: job,
-              stderr: '',
-            }),
-          } satisfies WorkspaceRun
-        },
-      },
+      workspace: sandbox('plain'),
+      browserWorkspace: sandbox('browser'),
     },
   )
   return { runtime, runs }
@@ -202,6 +209,40 @@ test('concurrent workers get separate sandboxes and tools, and report what was o
   expect(() => planLaunch(home, slotA, turnArgs, t3Env)).toThrow(/no run open/)
   await (await go('3')).settle!(true)
   await runtime.stop()
+})
+
+test('running out of time keeps the files, and any other ending discards them', async () => {
+  const { runtime, runs } = harness(async (_input, signal) => {
+    attach(slotA, 't1')
+    await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+    throw new Error('unreachable')
+  })
+  await expect(runtime.run(turn('1'), AbortSignal.timeout(50), async () => '')).rejects.toMatchObject({
+    code: 'run_failed',
+  })
+  expect(runs[0].checkpoint).toHaveBeenCalledOnce()
+
+  const changed = new AbortController()
+  const run = runtime.run(turn('1'), changed.signal, async () => '')
+  setTimeout(() => changed.abort(), 50)
+  await expect(run).rejects.toMatchObject({ code: 'run_failed' })
+  expect(runs[1].checkpoint).not.toHaveBeenCalled()
+})
+
+test('only a Job with the browser tool gets the browser sandbox', async () => {
+  const { runtime, runs } = harness(async (input) => {
+    const { folder } = input.jobId === '1' ? { folder: slotA } : { folder: slotB }
+    attach(folder, `t-${input.jobId}`)
+    return { threadId: `t-${input.jobId}`, runId: 'r', text: '' }
+  })
+  await Promise.all([
+    runtime.run({ ...turn('1'), tools: [] }, never, async () => ''),
+    runtime.run({ ...turn('2'), tools: ['browser'] }, never, async () => ''),
+  ])
+  expect(runs.map(({ job, image }) => [job, image])).toEqual([
+    ['job-1', 'plain'],
+    ['job-2', 'browser'],
+  ])
 })
 
 test('a run that fails or was entered by another thread leaves nothing open', async () => {

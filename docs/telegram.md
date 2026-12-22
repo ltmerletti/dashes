@@ -42,7 +42,7 @@ From `src/telegram/index.ts`:
 - On network errors, aborts during flight, HTTP 408/5xx, malformed 2xx responses, or missing `message_id`, it throws `TelegramSendError` with `outcome: 'uncertain'`.
 - If the request never connected, was aborted beforehand, or got HTTP 429, the outcome is `'unsent'`, with `retryAfterSeconds` when Telegram gives it. The coordinator sends these again by itself.
 - On validation failures or any other HTTP 4xx, the outcome is `'rejected'`.
-- After `'uncertain'` or `'rejected'`, the coordinator tells the owner, who can `/retry` or `/skip`. `send` never retries automatically.
+- After `'uncertain'` or `'rejected'`, the coordinator asks the owner whether to send it again. `send` never retries automatically.
 
 ## Security notes
 

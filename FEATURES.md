@@ -21,7 +21,7 @@ Both parts must pass before unattended use.
 ## Private alpha
 
 - [ ] Set up one owner, T3, Pi and Telegram from the CLI. After pairing, daily use works entirely in chat. No phone VPN, setup website or direct T3 input is needed.
-- [ ] Complete a one-off task without creating a schedule. Turn it into recurring work by chat, preserving useful files and confirming the objective, cadence, grants and reporting rule.
+- [ ] Complete a one-off task without creating a schedule. Turn it into recurring work by chat, preserving useful files and saying what it will do and how often.
 - [ ] **Try five surprise tasks.** After the build, choose five varied objectives within existing grants and write down their success criteria before running any. Give Pi only ordinary tools and the request. Aim for at least four correct outputs without a Dashes patch, prewritten task script, special MCP or new adapter. Report all failures. If another model is approved and within budget, rerun failures for diagnosis without changing the original score.
 - [ ] Run two different Jobs concurrently. Each has a separate workspace, schedule and history. Pi can fix a broken local script, test the fix and use it on a later wake. A failed attempt preserves the previous good state.
 - [ ] Test a broken script that exits successfully with empty output. Record an incomplete run. A valid quiet result identifies what was checked, when and the observation supporting it.

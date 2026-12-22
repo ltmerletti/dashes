@@ -1,15 +1,11 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import type { WorkerTool } from './contracts.js'
 import type { Schedule } from './schedule.js'
 
-export interface Change {
-  objective?: string
-  schedule?: Schedule
-  urgent?: boolean
-}
 export interface Job {
   id: number
   objective: string
-  state: 'proposed' | 'active' | 'paused' | 'stopped' | 'finished' | 'expired' | 'failed'
+  state: 'active' | 'paused' | 'stopped' | 'finished' | 'failed'
   /** Advances when unfinished work becomes obsolete. Results from an older revision are dropped. */
   revision: number
   /** Null for a one-time task. */
@@ -21,9 +17,11 @@ export interface Job {
   /** Failed runs in a row. */
   failures: number
   retry_at: number | null
-  /** An edit waiting for /confirm. */
-  change: Change | null
-  confirm_by: number | null
+  tools: WorkerTool[]
+  /** What a review said to fix in the next run. */
+  fix: string | null
+  /** Times in a row a review sent the work back. */
+  redos: number
 }
 export interface Turn {
   id: number
@@ -91,6 +89,15 @@ const migrations = [
     id INTEGER PRIMARY KEY, turn INTEGER NOT NULL REFERENCES turns(id), call TEXT NOT NULL,
     receipt TEXT NOT NULL, note TEXT NOT NULL, told INTEGER NOT NULL, UNIQUE(turn,call)
   );`,
+
+  `UPDATE jobs SET state='stopped' WHERE state IN ('proposed','expired');
+  ALTER TABLE jobs DROP COLUMN change;
+  ALTER TABLE jobs DROP COLUMN confirm_by;
+  ALTER TABLE actions DROP COLUMN told;
+  ALTER TABLE outbox ADD COLUMN asks TEXT;
+  ALTER TABLE jobs ADD COLUMN tools TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE jobs ADD COLUMN fix TEXT;
+  ALTER TABLE jobs ADD COLUMN redos INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */
@@ -146,11 +153,10 @@ export class Store {
   }
   /** Takes the part of the query after WHERE. */
   jobs(where: string, ...args: SQLInputValue[]): Job[] {
-    const parse = (json: unknown) => (json === null ? null : JSON.parse(String(json)))
     return this.rows<Job>(`SELECT * FROM jobs WHERE ${where}`, ...args).map((job) => ({
       ...job,
-      schedule: parse(job.schedule),
-      change: parse(job.change),
+      schedule: job.schedule && JSON.parse(String(job.schedule)),
+      tools: JSON.parse(String(job.tools)),
     }))
   }
   job(id: number): Job | undefined {

@@ -10,6 +10,20 @@
 docker build --label dashes.workspace=true -t dashes-worker:dev -f sandbox/worker.Dockerfile sandbox
 ```
 
+## The browser image
+
+`sandbox/browser.Dockerfile` has the same tools on Debian, plus Google Chrome, `playwright-core` and the `browse` command.
+
+```sh
+docker build --label dashes.workspace=true -t dashes-browser:dev -f sandbox/browser.Dockerfile sandbox
+```
+
+Only Jobs with the browser tool use this image. The tool is stored on the Job and the files are the same ones, so a Job can gain or lose the browser between runs. `browse URL...` opens up to 8 pages at once and prints their text and links. It exits 1 if none of them loaded. Scripts can `require('browser')` for a Playwright page.
+
+It is real Chrome in an ordinary window on a virtual screen, with the owner's timezone and without Playwright's automation flags. Its user agent, brands, screen and graphics are its own, so they agree with each other. Cookies are kept in the Job's files. Nothing is signed in. Rebuild the image now and then to get a current Chrome.
+
+Chrome runs with `--no-sandbox`, because the container has no privileges for it to build its own. The container is the sandbox, with the same filter in front of it. The limits are higher, and are listed as `browserLimits` in `src/service.ts`. Memory is `sandbox.browserMemoryMb` in the configuration, 2048 by default.
+
 ## Run tests
 
 Offline unit tests:
@@ -26,6 +40,7 @@ DASHES_DOCKER_SOCKET="$(docker context inspect --format '{{.Endpoints.docker.Hos
   DASHES_PI_BINARY="$(command -v pi)" \
   DASHES_DOCKER_SMOKE=1 \
   DASHES_WORKSPACE_IMAGE=dashes-worker:dev \
+  DASHES_BROWSER_IMAGE=dashes-browser:dev \
   DASHES_WORKSPACE_REQUIRE_CURL=1 \
   npm test -- test/workspace.test.ts test/workspace-pi.test.ts test/workspace-docker.test.ts test/pi-docker.test.ts
 ```
@@ -49,18 +64,20 @@ All options are validated with Zod in `DockerWorkspace`.
 
 | Option | Default | Range |
 | --- | --- | --- |
-| `runSeconds` | `900` (15 min) | `5`–`1800` (30 min) |
+| `runSeconds` | `900` (15 min) | `5`–`32400` (9 h) |
 | `commandTimeoutMs` | `120_000` (120 s) | `100`–`300_000` (5 min) |
-| `requestLimit` | `200` | `1`–`2000` |
+| `requestLimit` | `200` | `1`–`10000` |
 | `memoryMb` | `512` | `64`–`8192` |
 | `cpus` | `1` | `0.1`–`8` |
 | `pidsLimit` | `256` | `16`–`4096` |
 | `workspaceSizeMb` | `128` | `4`–`2048` |
 | `tmpSizeMb` | `64` | `4`–`1024` |
+| `openFiles` | `512` | `64`–`65536` |
 | `checkpointMaxBytes` | `max(160, workspaceSizeMb)` MiB (capped at 512 MiB) | `1 MiB`–`512 MiB` |
 | `egress` | `false` (`--network=none`) | `boolean` or `EgressOptions` |
+| `timezone` | `'UTC'` | IANA name |
 
-`TOOL_BYTES` remains 64 KiB for combined command output and file read/write payloads. Workspace and scratch tmpfs mounts keep `nosuid,nodev`. Scratch is also `noexec`. The workspace allows execution so agents can run tools they install. Both scale `nr_inodes` with their configured sizes. The `fsize` ulimit matches `max(workspaceSizeMb, tmpSizeMb)` and `nofile` is `512:512`.
+`TOOL_BYTES` remains 64 KiB for combined command output and file read/write payloads. Workspace and scratch tmpfs mounts keep `nosuid,nodev`. Scratch is also `noexec`. The workspace allows execution so agents can run tools they install. Both scale `nr_inodes` with their configured sizes. The `fsize` ulimit matches `max(workspaceSizeMb, tmpSizeMb)` and `nofile` matches `openFiles`.
 
 The worker container runs with a read-only root filesystem, `--ipc=none`, `--init`, `--no-healthcheck`, `--log-driver=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges=true`, root-owned `/bin/sleep` PID 1/2 enforcing `runSeconds`, and UID/GID 1000 for all tool operations.
 

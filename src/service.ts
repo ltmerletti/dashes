@@ -8,6 +8,21 @@ import { Store } from './store.js'
 import { T3Detach, T3Runtime } from './t3/index.js'
 import { DockerWorkspace } from './workspace/docker-workspace.js'
 
+/** One page can open a hundred connections and load tens of megabytes. */
+export const browserLimits = {
+  cpus: 2,
+  pidsLimit: 1024,
+  openFiles: 8192,
+  tmpSizeMb: 512,
+  egress: {
+    requestTimeoutMs: 300_000,
+    maxConnections: 200,
+    maxTotalBytes: 1024 ** 3,
+    proxyMemoryMb: 256,
+    proxyPidsLimit: 256,
+  },
+}
+
 export function t3Runtime(config: Settings, token: string, projectForJob?: (jobId: string) => string) {
   const model = { instanceId: config.provider, model: config.model }
   return new T3Runtime({
@@ -21,6 +36,7 @@ export function t3Runtime(config: Settings, token: string, projectForJob?: (jobI
       model,
       projectForJob,
     },
+    limits: { turnTimeoutMs: (config.sandbox.minutes + 10) * 60_000 },
   })
 }
 
@@ -40,14 +56,26 @@ export function createService(
   options: CoordinatorOptions = {},
 ): Service {
   const { sandbox } = config
-  const workspace = new DockerWorkspace({
+  const shared = {
     stateDir: join(home, 'workspaces'),
-    image: sandbox.image,
     binary: sandbox.dockerBinary,
     socket: sandbox.dockerSocket,
-    runSeconds: sandbox.minutes * 60,
+    // A little longer than the turn, so there is time to save the files of a run that hits the limit.
+    runSeconds: sandbox.minutes * 60 + 300,
+    requestLimit: 10_000,
+    timezone: config.timezone,
+  }
+  const workspace = new DockerWorkspace({
+    ...shared,
+    image: sandbox.image,
     memoryMb: sandbox.memoryMb,
-    egress: { requestTimeoutMs: 300_000 },
+    egress: { requestTimeoutMs: 300_000, maxTotalBytes: 1024 ** 3 },
+  })
+  const browserWorkspace = new DockerWorkspace({
+    ...shared,
+    image: sandbox.browserImage,
+    memoryMb: sandbox.browserMemoryMb,
+    ...browserLimits,
   })
   // Each needs the other: T3 asks which project a Job's run was given, and the sandbox starts T3 turns.
   const t3 = t3Runtime(config, token, (jobId) => runtime.projectForJob(jobId))
@@ -58,6 +86,7 @@ export function createService(
     mainTools,
     workerTools,
     workspace,
+    browserWorkspace,
   })
   const app = new Coordinator(store, runtime, channel, {
     maxWorkers: config.workerProjects.length,

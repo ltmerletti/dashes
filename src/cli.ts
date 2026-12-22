@@ -30,7 +30,10 @@ const help = `Dashes · one assistant you can text
 
 State lives in ~/.local/state/dashes. Set DASHES_HOME to use another folder.`
 
-async function ask(prompt: string, { hidden = false, fallback = '' } = {}) {
+async function ask(
+  prompt: string,
+  { hidden = false, fallback = '', signal }: { hidden?: boolean; fallback?: string; signal?: AbortSignal } = {},
+) {
   if (!stdin.isTTY) throw new Usage('This needs an interactive terminal.')
   const mute = new Writable({ write: (_data, _encoding, done) => done() })
   const rl = createInterface({ input: stdin, output: hidden ? mute : stdout, terminal: true })
@@ -39,7 +42,9 @@ async function ask(prompt: string, { hidden = false, fallback = '' } = {}) {
   const shown = fallback ? `${prompt} [${fallback}] ` : `${prompt} `
   try {
     if (hidden) stdout.write(shown)
-    return (await rl.question(hidden ? '' : shown, { signal: interrupt.signal })).trim() || fallback
+    return (await rl.question(hidden ? '' : shown, {
+      signal: signal ? AbortSignal.any([signal, interrupt.signal]) : interrupt.signal,
+    })).trim() || fallback
   } finally {
     rl.close()
     if (hidden) stdout.write('\n')
@@ -57,11 +62,17 @@ async function pick<T>(title: string, items: T[], label: (item: T) => string): P
 const signIn = z.strictObject({ token: z.string().min(1), expiresAt: z.iso.datetime() })
 
 async function login(home: string, endpoint: string, signal: AbortSignal) {
+  const signedIn = new AbortController()
   const result = await loginToT3({
     endpoint,
     signal,
-    onUrl: (url) => console.log(`\nOpen this link, choose "Full access" and approve:\n\n${url}\n`),
-  })
+    async onUrl(url) {
+      console.log(`\nOpen this link, choose "Full access" and approve:\n\n${url}\n`)
+      if (!stdin.isTTY) return
+      console.log('If your browser is on another machine, it ends on a page that will not load.')
+      return ask("Paste that page's address here:", { signal: signedIn.signal })
+    },
+  }).finally(() => signedIn.abort())
   if (result.access !== 'full-access' && result.access !== 'unknown')
     throw new Usage('Dashes needs Full access in T3 to start agents. Run this again and choose it.')
   const saved = { token: result.token, expiresAt: result.expiresAt.toISOString() }
@@ -78,6 +89,7 @@ async function login(home: string, endpoint: string, signal: AbortSignal) {
 
 async function setup(home: string, signal: AbortSignal) {
   console.log('In T3, open Settings → Sharing & access and copy the MCP URL.')
+  console.log('If T3 is on a server, use its https:// address, so the sign-in page opens on your own computer.')
   const endpoint = await ask('MCP URL:', { fallback: 'http://127.0.0.1:3773/mcp' })
   const { token } = await login(home, endpoint, signal)
   const config = await configure(
@@ -145,7 +157,7 @@ async function serve(home: string, command: 'chat' | 'run', signal: AbortSignal)
     const warn = () => {
       const days = Math.max(0, Math.floor((Date.parse(expiresAt) - Date.now()) / 86_400_000))
       if (days < 5)
-        service.app.notice(`My T3 sign-in runs out in ${days} days. Run "dashes login" on my computer.`)
+        service.app.notice(`My T3 sign-in runs out in ${days} days. Run "dashes login" on the server.`)
     }
     warn()
     reminder = setInterval(warn, 86_400_000)
