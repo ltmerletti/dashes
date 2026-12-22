@@ -49,6 +49,8 @@ export interface CoordinatorOptions {
   /** Waits between attempts at one run or review. The number of entries is the number of retries. */
   retryDelaysMs?: number[]
   turnTimeoutMs?: number
+  /** Whether agents in charge of repeating Jobs have helpers to call on. */
+  helpers?: boolean
   /** Main turns before the conversation moves to a new thread. */
   maxMainTurns?: number
   /** Each channel numbers its own updates. */
@@ -62,6 +64,7 @@ interface Failure {
   code?: string
   threadId?: string
   runId?: string
+  cost?: number
 }
 interface Action {
   call: string
@@ -77,6 +80,7 @@ interface Made {
   again?: boolean
 }
 interface Change {
+  name?: string
   objective?: string
   schedule?: Schedule
   urgent?: boolean
@@ -106,6 +110,7 @@ const help = [
   '/retry or /skip, if something got stuck',
 ].join('\n')
 
+const nameOf = (job: Job) => job.name ?? clip(job.objective.replace(/\s+/g, ' '), 80)
 const clip = (text: string, max: number) => (text.length > max ? text.slice(0, max - 1) + '…' : text)
 
 function split(text: string): string[] {
@@ -124,6 +129,7 @@ const LOST = 'One of my messages may not have reached you. Want me to send it ag
 
 function classify(error: unknown): Failure {
   const { code, submission, threadId, runId } = (error ?? {}) as Partial<Record<string, string>>
+  const { cost } = (error ?? {}) as { cost?: number }
   const status =
     code === 'needs_input'
       ? 'needs_input'
@@ -142,7 +148,7 @@ function classify(error: unknown): Failure {
           : code === 'timeout'
             ? 'it ran out of time'
           : "the run couldn't start"
-  return { status, reason, code, threadId, runId }
+  return { status, reason, code, threadId, runId, cost }
 }
 
 export class Coordinator {
@@ -163,6 +169,7 @@ export class Coordinator {
   private readonly minIntervalSeconds: number
   private readonly retryDelaysMs: number[]
   private readonly turnTimeoutMs: number
+  private readonly helpers: boolean
   private readonly maxMainTurns: number
   private readonly offsetKey: string
 
@@ -180,6 +187,7 @@ export class Coordinator {
     this.minIntervalSeconds = options.minIntervalSeconds ?? 300
     this.retryDelaysMs = options.retryDelaysMs ?? [60_000, 600_000]
     this.turnTimeoutMs = options.turnTimeoutMs ?? 60 * 60_000
+    this.helpers = options.helpers ?? false
     this.maxMainTurns = options.maxMainTurns ?? 40
     this.offsetKey = options.channelName ? `offset:${options.channelName}` : 'offset'
     localTime(0, this.timezone) // Fail now rather than on the first message if the name is wrong.
@@ -378,9 +386,20 @@ export class Coordinator {
       if (job.redos >= MAX_REDOS)
         throw new Refusal('It has been sent back enough. Tell the owner where it stands, or call stay_quiet.')
       const all = JSON.stringify([...new Set([...job.tools, ...tools])])
-      this.store.exec('UPDATE jobs SET tools=?,fix=?,redos=redos+1 WHERE id=?', all, fix, job.id)
+      this.store.exec(
+        'UPDATE jobs SET tools=?,fix=?,redos=redos+1,asked=coalesce(?,asked) WHERE id=?',
+        all,
+        fix,
+        this.asked(turn) ?? null,
+        job.id,
+      )
       this.rerun(job)
     })
+  }
+
+  /** The owner's question that a reviewed run was meant to answer. */
+  private asked(review: Turn) {
+    return this.store.one<{ body: string }>('SELECT body FROM turns WHERE id=?', review.report)?.body || undefined
   }
 
   private rerun(job: Job): string {
@@ -424,8 +443,9 @@ export class Coordinator {
       due = owed ? this.firstRun(change.schedule) : nextRun(change.schedule, now, now, this.timezone)
     else if (owed) due = now
     db.exec(
-      `UPDATE jobs SET state=?,objective=?,tools=?,schedule=?,urgent=?,due=?,
+      `UPDATE jobs SET name=?,state=?,objective=?,tools=?,schedule=?,urgent=?,due=?,
       failures=0,retry_at=NULL WHERE id=?`,
+      change.name ?? job.name,
       job.state === 'paused' ? 'paused' : 'active',
       objective,
       tools,
@@ -482,7 +502,8 @@ export class Coordinator {
     switch (call.name) {
       case 'control_job': {
         const note = this.control(call.args.action, call.args.job)
-        return { receipt: note, note }
+        const promise = call.args.action === 'run_now' ? ' You report how it went, even if nothing is new.' : ''
+        return { receipt: note + promise, note }
       }
       case 'start_task': {
         const at = this.when(call.args.at)
@@ -499,12 +520,13 @@ export class Coordinator {
         return this.repeats(id)
       }
       case 'change_job': {
-        const { job: id, task, tools, at: local, urgent } = call.args
+        const { job: id, name, task, tools, at: local, urgent } = call.args
         const job = this.find(id)
         if (job.state === 'stopped') throw new Refusal(`Job ${id} is stopped. Set up a new one instead.`)
         const schedule = this.cadence(call.args)
         const at = this.when(local)
         const change: Change = {
+          ...(name !== undefined && { name }),
           ...(task !== undefined && { objective: task }),
           ...(tools && { tools }),
           ...(schedule && { schedule }),
@@ -529,15 +551,23 @@ export class Coordinator {
       case 'follow_up': {
         const { job: id, request, tools, at: local } = call.args
         const job = this.find(id)
-        if (job.schedule)
-          throw new Refusal(`Job ${id} repeats. Use change_job, or start_task for separate work.`)
-        if (job.state !== 'finished' && job.state !== 'failed')
-          throw new Refusal(`Job ${id} isn't finished. It's ${job.state}.`)
-        const objective = `${job.objective}\n\nFollow-up: ${request}`
-        if (objective.length > 6000)
-          throw new Refusal(`Job ${id} has grown too long. Use start_task instead.`)
+        const over = job.state === 'finished' || job.state === 'failed'
+        if (!over && job.state !== 'active') throw new Refusal(`Job ${id} is ${job.state}.`)
+        if (!over && !job.schedule && job.due !== NEVER)
+          throw new Refusal(`Job ${id} has not started yet. Use change_job.`)
         const at = this.when(local)
-        this.apply(job, { objective, tools }, at ?? this.now())
+        if (!over && at !== undefined) throw new Refusal('at is only for finished one-time work. Leave it out.')
+        const asked = job.asked ? `${job.asked}\n\n${request}` : request
+        if (asked.length > 6000) throw new Refusal(`Job ${id} already has enough to answer. Wait for its report.`)
+        const all = JSON.stringify([...new Set([...job.tools, ...(tools ?? [])])])
+        // If it is busy, this waits until that run is done.
+        db.exec(
+          "UPDATE jobs SET state='active',tools=?,asked=?,retry_at=?,failures=0 WHERE id=?",
+          all,
+          asked,
+          at ?? this.now(),
+          id,
+        )
         return this.started(id, at)
       }
       default:
@@ -545,7 +575,7 @@ export class Coordinator {
     }
   }
 
-  private create(work: { task: string; tools?: WorkerTool[] }, due: number, schedule?: Schedule, urgent = false) {
+  private create(work: { name: string; task: string; tools?: WorkerTool[] }, due: number, schedule?: Schedule, urgent = false) {
     const db = this.store
     const { n } = db.one<{ n: number }>(
       "SELECT count(*) AS n FROM jobs WHERE state IN ('active','paused')",
@@ -553,7 +583,8 @@ export class Coordinator {
     if (n >= this.maxJobs)
       throw new Refusal(`There are already ${n} open Jobs, which is the limit. One has to be stopped first.`)
     const { lastInsertRowid } = db.exec(
-      "INSERT INTO jobs(objective,tools,state,schedule,urgent,due) VALUES (?,?,'active',?,?,?)",
+      "INSERT INTO jobs(name,objective,tools,state,schedule,urgent,due) VALUES (?,?,?,'active',?,?,?)",
+      work.name,
       work.task,
       JSON.stringify(work.tools ?? []),
       schedule ? JSON.stringify(schedule) : null,
@@ -653,7 +684,7 @@ export class Coordinator {
     const jobs = id ? [this.find(id)] : this.recentJobs()
     const lines = jobs.map((job) => {
       const cadence = job.schedule ? describeSchedule(job.schedule) + ', ' : ''
-      return `#${job.id} ${cadence}${this.phase(job)}: ${id ? clip(job.objective, 1000) : clip(job.objective.replace(/\s+/g, ' '), 80)}`
+      return `#${job.id} ${cadence}${this.phase(job)}: ${id ? clip(job.objective, 1000) : nameOf(job)}`
     })
     if (id) {
       const worked = this.lastSuccess(id)
@@ -666,12 +697,23 @@ export class Coordinator {
     return lines.join('\n') || 'Nothing on my plate. Text me what you need.'
   }
 
+  /** When the usual work was last done. Answering a question in between does not count. */
   private lastSuccess(job: number) {
     return this.store.one<{ at: number | null }>(
       `SELECT max(finished) AS at FROM turns WHERE job=? AND kind='worker' AND status='done'
-      AND json_extract(output,'$.outcome')!='blocked'`,
+      AND body='' AND json_extract(output,'$.outcome')!='blocked'`,
       job,
     )!.at
+  }
+
+  /** What every run so far got through, quiet ones included. */
+  private totals(job: number) {
+    const sums = this.store.rows<{ key: string; total: number }>(
+      `SELECT key,sum(value) AS total FROM turns,json_each(turns.output,'$.counts')
+      WHERE job=? AND kind='worker' AND status='done' GROUP BY key ORDER BY min(turns.id)`,
+      job,
+    )
+    return sums.length ? Object.fromEntries(sums.map(({ key, total }) => [key, total])) : undefined
   }
 
   /** The latest report, then the latest ones that had something to say. */
@@ -714,7 +756,9 @@ export class Coordinator {
       const next =
         job.due > now ? job.due : job.schedule ? nextRun(job.schedule, job.due, now, this.timezone) : NEVER
       db.exec('UPDATE jobs SET due=?,retry_at=NULL WHERE id=?', next, job.id)
-      db.queue('worker', '', { job })
+      // The work itself comes before questions about it.
+      const begun = db.one("SELECT 1 FROM turns WHERE job=? AND kind='worker' AND status='done'", job.id)
+      db.queue('worker', begun && job.asked ? job.asked : '', { job })
     }
   }
 
@@ -768,7 +812,10 @@ export class Coordinator {
     if (turn.kind === 'worker') {
       input.role = 'worker'
       input.jobId = String(turn.job)
-      input.tools = db.job(turn.job!)!.tools
+      const job = db.job(turn.job!)!
+      input.tools = job.tools
+      input.lead = this.leads(job)
+      input.title = `${nameOf(job)} #${job.id}`
     } else {
       input.threadId = db.get('mainThread') || undefined
       db.set('mainTurns', String(input.threadId ? Number(db.get('mainTurns') ?? 0) + 1 : 1))
@@ -781,6 +828,11 @@ export class Coordinator {
       turn.id,
     )
     return input
+  }
+
+  /** Repeating work has an agent in charge of it, from one run to the next. */
+  private leads(job: Job) {
+    return this.helpers && !!job.schedule
   }
 
   private prompt(turn: Turn): string {
@@ -796,13 +848,27 @@ export class Coordinator {
         fix: job.fix ?? undefined,
         repeats: job.schedule ? describeSchedule(job.schedule) : undefined,
         lastRun: worked ? localTime(worked, timezone) : undefined,
+        asked: turn.body || undefined,
+        totals: this.totals(job.id),
+        lead: this.leads(job)
+          ? {
+              reports: this.reports(job.id, 3).map(({ at, outcome, summary }) => ({ at, outcome, summary })),
+              told: db
+                .rows<{ body: string }>(
+                  'SELECT body FROM outbox WHERE job=? AND report IS NOT NULL ORDER BY id DESC LIMIT 3',
+                  job.id,
+                )
+                .map(({ body }) => body),
+            }
+          : undefined,
         handoff: job.handoff,
         tools: job.tools,
         now,
         timezone,
       })
     }
-    const earlierSummary = db.get('mainThread') ? undefined : db.get('summary')
+    const continues = !!db.get('mainThread')
+    const earlierSummary = continues ? undefined : db.get('summary')
     if (turn.kind === 'review') {
       const job = db.job(turn.job!)!
       const lastTold = db.one<{ body: string }>(
@@ -815,13 +881,18 @@ export class Coordinator {
         earlierSummary,
         job: job.id,
         task: clip(job.objective, 6000),
-        oneTime: !job.schedule,
+        waiting: this.ownerWaits(turn),
+        asked: this.asked(turn),
+        totals: this.totals(job.id),
         tools: job.tools,
         lastTold: lastTold && clip(lastTold, 1000),
         report: JSON.parse(output),
       })
     }
     const replied = turn.reply_to ? this.message(turn.reply_to) : undefined
+    const shown: Record<string, string> = continues ? JSON.parse(db.get('shownJobs') || '{}') : {}
+    const jobs = this.recentJobs().map((job) => this.view(job, shown))
+    db.set('shownJobs', JSON.stringify(shown))
     const recentMessages = db
       .rows<{ who: string; body: string }>(
         `SELECT 'owner' AS who,body,started AS at FROM turns WHERE kind='owner' AND started IS NOT NULL AND id!=?
@@ -834,8 +905,8 @@ export class Coordinator {
       now,
       timezone,
       earlierSummary,
-      recentMessages,
-      jobs: this.recentJobs().map((job) => this.view(job)),
+      ...(continues ? { sentWithoutYou: this.sentWithoutYou(turn) } : { recentMessages }),
+      jobs,
       replyingTo: replied && {
         message: replied.body,
         job: replied.job ?? undefined,
@@ -845,16 +916,50 @@ export class Coordinator {
     })
   }
 
-  private view(job: Job) {
+  /** Texts such as "Paused #3" that went out since the last main turn and are not in its thread. */
+  private sentWithoutYou(turn: Turn) {
+    const last = this.store.rows<{ started: number; output: string | null }>(
+      `SELECT started,output FROM turns WHERE kind IN ('owner','review') AND started IS NOT NULL AND id!=?
+      ORDER BY started DESC LIMIT 10`,
+      turn.id,
+    )
+    const mine = last.map(({ output }) => (output ? String(JSON.parse(output)) : ''))
+    const sent = this.store
+      .rows<{ body: string }>("SELECT body FROM outbox WHERE status='sent' AND at>=? ORDER BY id", last[0]?.started ?? 0)
+      .filter(({ body }) => !mine.some((text) => text.includes(body)))
+      .slice(-8)
+      .map(({ body }) => clip(body, 500))
+    return sent.length ? sent : undefined
+  }
+
+  /** The thread remembers a Job it has been shown, so after that it only gets what may have changed. */
+  private view(job: Job, shown: Record<string, string>) {
     const worked = this.lastSuccess(job.id)
-    return {
+    const { n, cost } = this.store.one<{ n: number; cost: number | null }>(
+      "SELECT sum(status='done') AS n,sum(cost) AS cost FROM turns WHERE job=? AND kind='worker'",
+      job.id,
+    )!
+    const news = {
       job: job.id,
+      name: job.name ?? undefined,
+      status: this.phase(job),
+      lastWorked: worked ? localTime(worked, this.timezone) : undefined,
+      runs: n || undefined,
+      workerCost: cost === null ? (n ? 'Dashes has no record of it' : undefined) : `$${cost && cost.toFixed(cost < 0.1 ? 3 : 2)}`,
+      totals: this.totals(job.id),
+    }
+    const details = {
       task: clip(job.objective, 2000),
       repeats: job.schedule ? describeSchedule(job.schedule) : undefined,
       urgent: job.urgent ? true : undefined,
       tools: job.tools.length ? job.tools : undefined,
-      status: this.phase(job),
-      lastWorked: worked ? localTime(worked, this.timezone) : undefined,
+    }
+    const same = shown[job.id] === JSON.stringify(details)
+    shown[job.id] = JSON.stringify(details)
+    if (same) return news
+    return {
+      ...news,
+      ...details,
       latestReports: this.reports(job.id, 2).map(({ at, outcome, summary }) => ({
         at,
         outcome,
@@ -886,7 +991,7 @@ export class Coordinator {
         return reports.length ? JSON.stringify(reports) : `Job ${call.args.job} has no reports yet.`
       }
       if (call.name === 'stay_quiet') {
-        if (turn.kind !== 'review' || !(this.store.job(turn.job!)?.schedule || made.again))
+        if (turn.kind !== 'review' || !(made.again || !this.ownerWaits(turn)))
           throw new Refusal('The owner is waiting for an answer. Reply in plain text.')
         made.quiet = true
         return 'OK, nothing will be sent.'
@@ -947,11 +1052,29 @@ export class Coordinator {
     return turn.kind === 'review' && !quiet && !again && !this.nothingNew(turn) && !!this.store.job(turn.job!)?.schedule
   }
 
+  /** Whether a review is about something the owner asked for, and not about a usual run of repeating work. */
+  private ownerWaits(review: Turn) {
+    return !this.store.job(review.job!)?.schedule || !!this.asked(review) || this.checkOwed(review.job!)
+  }
+
+  /** Whether the owner asked for repeating work to run now and has not heard from it since. */
+  private checkOwed(job: number) {
+    return !!this.store.one(
+      `SELECT 1 FROM actions JOIN turns ON turns.id=actions.turn
+      WHERE json_extract(call,'$.name')='control_job' AND json_extract(call,'$.args.action')='run_now'
+        AND json_extract(call,'$.args.job')=?
+        AND NOT EXISTS (SELECT 1 FROM outbox WHERE job=? AND report IS NOT NULL AND at>=turns.started)`,
+      job,
+      job,
+    )
+  }
+
   /** Whether a review is about a quiet run of repeating work, which the owner need not hear about. */
   private nothingNew(turn: Turn) {
-    return !!this.store.one(
+    return !this.checkOwed(turn.job!) && !!this.store.one(
       `SELECT 1 FROM turns JOIN jobs ON jobs.id=turns.job
-      WHERE turns.id=? AND jobs.schedule IS NOT NULL AND json_extract(turns.output,'$.outcome')='quiet'`,
+      WHERE turns.id=? AND turns.body='' AND jobs.schedule IS NOT NULL
+      AND json_extract(turns.output,'$.outcome')='quiet'`,
       turn.report,
     )
   }
@@ -969,9 +1092,10 @@ export class Coordinator {
     const db = this.store
     const ref = result ?? failure
     db.exec(
-      'UPDATE turns SET thread_id=coalesce(?,thread_id),run_id=coalesce(?,run_id),finished=? WHERE id=?',
+      'UPDATE turns SET thread_id=coalesce(?,thread_id),run_id=coalesce(?,run_id),cost=?,finished=? WHERE id=?',
       ref?.threadId ?? null,
       ref?.runId ?? null,
+      ref?.cost ?? null,
       this.now(),
       turn.id,
     )
@@ -998,7 +1122,7 @@ export class Coordinator {
     if (turn.kind === 'review') {
       if (!made.again) db.exec('UPDATE jobs SET redos=0 WHERE id=?', job!.id)
       const silent = made.quiet || (!text && (made.again || this.nothingNew(turn)))
-      if (!silent) this.tell(text || this.unwritten(job!), { job, report: turn.report })
+      if (!silent) this.tell(text || this.unwritten(job!), { job, report: turn.report, now: this.ownerWaits(turn) })
     } else {
       this.tell(text || this.notes(this.actions(turn.id)))
     }
@@ -1012,13 +1136,17 @@ export class Coordinator {
   private complete(turn: Turn, job: Job, report: Report) {
     const db = this.store
     const worked = report.outcome !== 'blocked'
+    // A question that arrived during this run still needs a run of its own.
+    const waiting = !!job.asked && job.asked !== turn.body
     db.exec(
       'UPDATE jobs SET fix=NULL,handoff=coalesce(?,handoff),failures=?,state=? WHERE id=?',
       report.handoff ?? null,
       worked ? 0 : job.failures,
-      job.schedule ? job.state : 'finished',
+      job.schedule || waiting ? job.state : 'finished',
       job.id,
     )
+    if (waiting) db.exec('UPDATE jobs SET retry_at=? WHERE id=?', this.now(), job.id)
+    else db.exec('UPDATE jobs SET asked=NULL WHERE id=?', job.id)
     if (worked && job.schedule && this.failing(job)) this.tell(`#${job.id} is working again.`, { job })
     // Quiet runs stay local, except where the quality of the work is still in question.
     const first = !db.one(
@@ -1027,7 +1155,8 @@ export class Coordinator {
       turn.id,
     )
     const lacking = report.needs?.some((tool) => !job.tools.includes(tool))
-    if (report.outcome !== 'quiet' || !job.schedule || first || job.redos || lacking) db.queue('review', '', { job, report: turn.id })
+    if (report.outcome !== 'quiet' || !job.schedule || turn.body || first || job.redos || lacking || this.checkOwed(job.id))
+      db.queue('review', '', { job, report: turn.id })
   }
 
   private fail(turn: Turn, failure: Failure) {
@@ -1078,6 +1207,7 @@ export class Coordinator {
 
     // The thread itself may be the problem, unless T3 was simply out of reach.
     if (failure.code !== 'unavailable') this.forgetThread()
+    db.set('shownJobs', '')
     const delay = (turn.kind === 'owner' ? OWNER_RETRY_MS : this.retryDelaysMs)[turn.attempt - 1]
     if (delay !== undefined) {
       db.exec(
@@ -1126,16 +1256,16 @@ export class Coordinator {
     this.store.exec("UPDATE turns SET status='skipped' WHERE kind='summary' AND status='queued'")
   }
 
-  /** Queues a text. Unprompted news from a repeating Job waits until quiet hours are over. */
-  private tell(text: string, about: { job?: Job; report?: number | null; asks?: Question } = {}) {
-    const { job, report = null, asks = null } = about
+  /** Queues a text. Unprompted news from a repeating Job waits until quiet hours are over, unless `now`. */
+  private tell(text: string, about: { job?: Job; report?: number | null; asks?: Question; now?: boolean } = {}) {
+    const { job, report = null, asks = null, now = false } = about
     for (const body of split(text))
       this.store.exec(
         'INSERT INTO outbox(body,job,revision,hold,report,asks,at) VALUES (?,?,?,?,?,?,?)',
         body,
         job?.id ?? null,
         job?.revision ?? null,
-        Number(!!job?.schedule && !job.urgent),
+        Number(!!job?.schedule && !job.urgent && !now),
         report,
         asks,
         this.now(),

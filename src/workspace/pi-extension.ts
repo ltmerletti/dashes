@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { ToolSpec } from '../contracts.js'
 import { workspaceOperation } from './docker-workspace.js'
 import { callPiWorkspace } from './pi-binding.js'
 
@@ -18,16 +19,8 @@ const tools = [
   { op: 'list', description: 'List a workspace directory. Use "." to list its root.', fields: ['path'] },
 ] as const
 
-interface PiTool {
-  name: string
+interface PiTool extends ToolSpec {
   label: string
-  description: string
-  parameters: {
-    type: 'object'
-    properties: Record<string, { type: 'string' }>
-    required: string[]
-    additionalProperties: false
-  }
   execute(
     id: string,
     args: Record<string, unknown>,
@@ -39,7 +32,23 @@ interface PiTool {
   }>
 }
 
-export const workspaceTools = tools.map(({ op }) => 'workspace_' + op)
+export const workspaceSpecs: ToolSpec[] = tools.map(({ op, description, fields }) => ({
+  name: 'workspace_' + op,
+  description,
+  parameters: {
+    type: 'object',
+    properties: Object.fromEntries(fields.map((field) => [field, { type: 'string' }])),
+    required: [...fields],
+    additionalProperties: false,
+  },
+}))
+export const workspaceTools = workspaceSpecs.map(({ name }) => name)
+
+/** Runs a `workspace_` tool in the sandbox behind `socket`. */
+export function callWorkspaceTool(socket: string, name: string, args: unknown, signal?: AbortSignal) {
+  const op = name.replace('workspace_', '')
+  return callPiWorkspace(socket, workspaceOperation.parse({ ...(args as object), op }), signal)
+}
 
 export function piWorkspaceArgs(agentDir: string): string[] {
   if (!isAbsolute(agentDir)) throw new Error('Pi requires a trusted absolute agent directory')
@@ -66,21 +75,12 @@ export function piWorkspaceArgs(agentDir: string): string[] {
 export default function workspaceExtension(pi: { registerTool(tool: PiTool): void }) {
   const socket = process.env.DASHES_PI_WORKSPACE_SOCKET
   if (!socket || !isAbsolute(socket)) throw new Error('Pi workspace connection is missing')
-  for (const { op, description, fields } of tools) {
-    const name = 'workspace_' + op
+  for (const spec of workspaceSpecs) {
     pi.registerTool({
-      name,
-      label: name,
-      description,
-      parameters: {
-        type: 'object',
-        properties: Object.fromEntries(fields.map((field) => [field, { type: 'string' as const }])),
-        required: [...fields],
-        additionalProperties: false,
-      },
+      ...spec,
+      label: spec.name,
       async execute(_id, args, signal) {
-        const operation = workspaceOperation.parse({ ...args, op })
-        const result = await callPiWorkspace(socket, operation, signal)
+        const result = await callWorkspaceTool(socket, spec.name, args, signal)
         return {
           content: [{ type: 'text', text: JSON.stringify(result) }],
           details: undefined,

@@ -1,6 +1,7 @@
 import { chmodSync, writeFileSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { Settings } from '../config.js'
 import { workspaceTools } from '../workspace/pi-extension.js'
 import { claimBinding } from './bindings.js'
 
@@ -90,14 +91,14 @@ export const sessionsFolder = (home: string) => join(home, 'pi-sessions')
 
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
 
-/** Writes the script to use as the binary path of a dedicated Pi provider in T3. */
-export function installLauncher(home: string, piBinary: string): string {
-  if (!isAbsolute(piBinary)) throw new Error('Use the full path to the Pi binary')
-  const script = join(home, 'dashes-pi')
+/** Writes the script to use as the binary path of a dedicated provider entry in T3. */
+export function installLauncher(home: string, agent: Settings['agent'], binary: string): string {
+  if (!isAbsolute(binary)) throw new Error('Use the full path to the program')
+  const script = join(home, `dashes-${agent}`)
   const entry = join(dirname(fileURLToPath(import.meta.url)), 'launcher-main.js')
   writeFileSync(
     script,
-    `#!/bin/sh\nexec ${[process.execPath, entry, home, piBinary].map(quote).join(' ')} "$@"\n`,
+    `#!/bin/sh\nexec ${[process.execPath, entry, home, agent, binary].map(quote).join(' ')} "$@"\n`,
     { mode: 0o700 },
   )
   chmodSync(script, 0o700)

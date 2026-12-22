@@ -39,6 +39,8 @@ export async function serveTools(path: string, handler: SocketHandler): Promise<
       let reply: z.infer<typeof response>
       try {
         const { thread, name, args } = request.parse(JSON.parse(await readAll(socket)))
+        // Waiting for helpers can take most of an hour.
+        socket.setTimeout(0)
         reply = { ok: await handler(name, args, thread) }
       } catch (error) {
         reply = { error: error instanceof Error ? error.message.slice(0, 2000) : 'Dashes refused that call' }
@@ -70,7 +72,8 @@ export async function callTool(
   socket.setTimeout(TIMEOUT_MS, () => socket.destroy(new Error('Dashes did not answer in time')))
   try {
     const reply = readAll(socket)
-    socket.end(JSON.stringify({ thread, name, args }))
+    // Once Dashes has the call, the socket closing is the only sign of trouble worth acting on.
+    socket.end(JSON.stringify({ thread, name, args }), () => socket.setTimeout(0))
     const parsed = response.parse(JSON.parse(await reply))
     if ('error' in parsed) throw new Error(parsed.error)
     return parsed.ok

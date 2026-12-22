@@ -1,3 +1,8 @@
+FROM node:24.24.0-alpine AS node
+WORKDIR /opt/mcp
+COPY mcp/package.json mcp/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
+
 FROM python:3.13.16-alpine3.24
 
 # Pin packages against Alpine 3.24.2 for reproducible builds.
@@ -15,6 +20,7 @@ RUN apk add --no-cache \
       jq=1.8.2-r0 \
       less=702-r0 \
       nodejs=24.24.0-r0 \
+      npm=11.12.1-r0 \
       patch=2.8.1-r0 \
       procps-ng=4.0.6-r0 \
       sed=4.9-r2 \
@@ -26,5 +32,10 @@ RUN apk add --no-cache \
     && mkdir -p /workspace \
     && chown 1000:1000 /workspace
 
+COPY --from=node /opt/mcp/node_modules /opt/mcp/node_modules
+COPY mcp/mcp.js /opt/mcp/
+RUN chmod 755 /opt/mcp/mcp.js && ln -s /opt/mcp/mcp.js /usr/local/bin/mcp
+
+ENV npm_config_update_notifier=false
 WORKDIR /workspace
 USER 1000:1000

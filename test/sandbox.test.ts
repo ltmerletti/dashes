@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { ToolSpec, TurnInput } from '../src/contracts.js'
 import { type Binding, claimBinding, publishBinding, resetBindings } from '../src/sandbox/bindings.js'
-import { extensionPath, installLauncher, planLaunch } from '../src/sandbox/launcher.js'
+import { sessionCost } from '../src/sandbox/cost.js'
+import { extensionPath, installLauncher, planLaunch, sessionsFolder } from '../src/sandbox/launcher.js'
 import { SandboxRuntime, type AgentStarter, type SandboxOptions } from '../src/sandbox/runtime.js'
 import { callTool, serveTools } from '../src/sandbox/tool-socket.js'
 import { T3Detach } from '../src/t3/index.js'
@@ -20,11 +21,12 @@ let home: string
 let main: string
 let slotA: string
 let slotB: string
+let slotH: string
 
 beforeEach(() => {
   // Unix socket paths are short, so avoid the long macOS temporary folder.
   home = realpathSync(mkdtempSync('/tmp/dashes-test-'))
-  ;[main, slotA, slotB] = ['main', 'a', 'b'].map((name) => {
+  ;[main, slotA, slotB, slotH] = ['main', 'a', 'b', 'h'].map((name) => {
     mkdirSync(join(home, name))
     return join(home, name)
   })
@@ -164,8 +166,11 @@ function harness(inner: AgentStarter['run']) {
       ],
       mainTools: [spec('start_task')],
       workerTools: [spec('finish')],
+      leadTools: [spec('finish'), spec('delegate')],
+      helperSlots: [{ projectId: 'ph', folder: slotH }],
       workspace: sandbox('plain'),
       browserWorkspace: sandbox('browser'),
+      leadWorkspace: sandbox('job'),
     },
   )
   return { runtime, runs }
@@ -227,6 +232,61 @@ test('running out of time keeps the files, and any other ending discards them', 
   setTimeout(() => changed.abort(), 50)
   await expect(run).rejects.toMatchObject({ code: 'run_failed' })
   expect(runs[1].checkpoint).not.toHaveBeenCalled()
+})
+
+test('a lead shares its sandbox with helpers, which queue for places and report back to it', async () => {
+  let helping = 0
+  let most = 0
+  const { runtime, runs } = harness(async (input) => {
+    if (input.jobId === '1') {
+      const at = attach(slotA, 'lead')
+      const text = await callTool(at.tools, 'lead', 'delegate', { parts: ['read a', 'read b', 'break'] })
+      return { threadId: 'lead', runId: 'r', text }
+    }
+    most = Math.max(most, ++helping)
+    expect(runtime.projectForJob(input.jobId!)).toBe('ph')
+    const thread = `h-${input.jobId}`
+    const at = attach(slotH, thread)
+    const { part, guide } = JSON.parse(input.prompt.split('\n').at(-1)!)
+    expect(guide).toBe('job-1')
+    expect(input.title).toMatch(/^Rows #1, helper [123]$/)
+    helping--
+    if (part === 'break') throw new Error('T3 lost it')
+    const { stdout } = await callPiWorkspace(at.workspace, { op: 'shell', command: 'pwd' })
+    await callTool(at.tools, thread, 'finish', { outcome: 'result', summary: `${part} in ${stdout}` })
+    return { threadId: thread, runId: 'r', text: '' }
+  })
+  const result = await runtime.run({ ...turn('1'), title: 'Rows #1', lead: true }, never, async () => '')
+  expect(JSON.parse(result.text)).toEqual([
+    { part: 1, outcome: 'result', summary: 'read a in job-1' },
+    { part: 2, outcome: 'result', summary: 'read b in job-1' },
+    { part: 3, outcome: 'failed', summary: 'T3 lost it' },
+  ])
+  expect(result.activity).toEqual({ commands: 2, failedCommands: 0 })
+  expect(runs).toHaveLength(1)
+  expect(runs[0].cancel).not.toHaveBeenCalled()
+  expect(most).toBe(1)
+  await result.settle!(true)
+})
+
+test('a run costs what its own Pi sessions say, and nothing from before it or beside it', async () => {
+  const start = Date.now()
+  mkdirSync(sessionsFolder(home))
+  const session = (name: string, cwd: string, at: number, ...costs: number[]) =>
+    writeFileSync(
+      join(sessionsFolder(home), `${name}.jsonl`),
+      [
+        { type: 'session', cwd, timestamp: new Date(at).toISOString() },
+        ...costs.map((total) => ({ type: 'message', message: { usage: { cost: { total } } } })),
+      ]
+        .map((line) => JSON.stringify(line))
+        .join('\n') + '\n{"type":"mess',
+    )
+  expect(await sessionCost(home, slotA, start)).toBeUndefined()
+  session('mine', slotA, start + 1, 0.25, 0.5)
+  session('earlier', slotA, start - 60_000, 8)
+  session('other', slotB, start + 1, 16)
+  expect(await sessionCost(home, slotA, start)).toBe(0.75)
 })
 
 test('only a Job with the browser tool gets the browser sandbox', async () => {
@@ -329,9 +389,9 @@ test.runIf(!!process.env.DASHES_PI_BINARY)(
         }) + '\\n'), 50) })
       }`,
     )
-    const script = installLauncher(home, process.env.DASHES_PI_BINARY!)
+    const script = installLauncher(home, 'pi', process.env.DASHES_PI_BINARY!)
     // Vitest runs from src, but T3 runs the built launcher.
-    writeFileSync(script, `#!/bin/sh\nexec '${process.execPath}' '${join(process.cwd(), 'dist/sandbox/launcher-main.js')}' '${home}' '${process.env.DASHES_PI_BINARY}' "$@"\n`)
+    writeFileSync(script, `#!/bin/sh\nexec '${process.execPath}' '${join(process.cwd(), 'dist/sandbox/launcher-main.js')}' '${home}' pi '${process.env.DASHES_PI_BINARY}' "$@"\n`)
     publishBinding(home, slotA, worker())
     const child = spawn(script, ['--mode', 'rpc', '--extension', bridge], {
       cwd: slotA,

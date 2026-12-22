@@ -1,6 +1,6 @@
 <img src="docs/assets/hero.svg" width="100%" alt="Dashes">
 
-Dashes is a self-hosted assistant you text over Telegram or in a terminal. It gives tasks to [Pi](https://pi.dev) agents in [T3 Code](https://github.com/pingdotgg/t3code) and texts you the results. You can open any agent's thread in T3 to see what it did.
+Dashes is a self-hosted assistant you text over Telegram or in a terminal. It gives tasks to [Pi](https://pi.dev) or [OpenCode](https://opencode.ai) agents in [T3 Code](https://github.com/pingdotgg/t3code) and texts you the results. You can open any agent's thread in T3 to see what it did.
 
 <img src="docs/assets/chat.svg" width="100%" alt="A text conversation. You, 9:02: can you set up a watcher and lmk if you find a really good deal on a raspi? 4 or 5, either is fine Dashes, 9:02: Yeah, I&#x27;ll check Facebook, eBay and Craigslist every hour and text you when I find something. You, 9:20: also does the new t3 update break anything for me Dashes, 9:22: Doesn&#x27;t look like it. I read the release notes and it&#x27;s mostly bug fixes. Dashes, 10:03: First check is done. Dave posted this 20 minutes ago: Raspberry Pi 4, 4 GB, with case and charger $30, local pickup facebook.com/marketplace/item/7302... Dashes, 10:03: The other 4 GB ones I saw were $45 to $55, so this is a good price. You, 10:06: oh nice, just messaged them. keep looking in case it&#x27;s gone Dashes, 10:06: Will do.">
 
@@ -10,7 +10,7 @@ Dashes, T3 Code and the agents all run on a server that stays on, so jobs keep g
 
 ## Setup
 
-Install Dashes on the server that runs T3 Code. You need Node 22.18, T3 Code 0.1.17, Pi 1.10 and Docker 27.1, or newer. The tests pass on Linux, but the whole thing has only been run on macOS so far.
+Install Dashes on the server that runs T3 Code. You need Node 22.18, T3 Code 0.1.17, Docker 27.1, and Pi 1.10 or OpenCode 2.6.7, or newer. The tests pass on Linux, but the whole thing has only been run on macOS so far.
 
 ```sh
 npx --yes pnpm@10.34.9 install --frozen-lockfile
@@ -24,7 +24,7 @@ Setup asks for T3's address. Give it the Tailscale one, like `https://server.you
 
 Then it prints a sign-in link. Open it on your laptop, choose **Full access** and approve. The browser ends on a page that won't load, because it's trying to reach Dashes on your laptop. Copy that page's address and paste it into setup. The sign-in lasts 30 days.
 
-Last, add a Pi provider in T3's settings with the path and environment variable that setup prints, and turn on its **Usage access**. T3's Usage page then shows what Dashes costs.
+Last, add a Pi or OpenCode provider in T3's settings with the path that setup prints. OpenCode uses the sign-in you already have. For Pi, also add the environment variable that setup prints and turn on **Usage access**, and T3's Usage page then shows what Dashes costs.
 
 To chat in the terminal:
 
@@ -62,15 +62,17 @@ Quiet hours, the model and the time limit are set in `~/.local/state/dashes/conf
 
 <img src="docs/assets/parts.svg" width="100%" alt="What runs where. You text Dashes from Telegram or a terminal. On your server, Dashes saves messages, runs the timers, sends the texts and starts containers. It passes your messages to the main agent, which runs in T3 Code and hands out the tasks. Each task goes to a worker, a separate agent in T3 Code that does that task and sends back a report. It runs each worker&#x27;s commands in a new Docker container, which can reach the public web on ports 80 and 443 through a filter.">
 
-You text with the main agent. When you give it a task, it starts a second agent, called a worker, to do it. The worker sends back a report when it's done, and the main agent reads it and decides whether to text you.
+You text with the main agent. When you ask a question or give it a task, it starts a second agent, called a worker, to do it. The worker sends back a report when it's done, and the main agent reads it and texts you the answer. Ask something more about it and the question goes back to that worker's files and notes.
 
-The main agent gives each worker one goal and the tools for it. Every worker has a shell, Python and Node, and some also get Chrome, for sites like Facebook Marketplace that need it. If the report falls short of the goal, the main agent sends the work back with a note on what's missing. A request with unrelated parts goes to several workers.
+The main agent gives each worker one goal and the tools for it. Every worker has a shell, Python and Node, and some also get Chrome, for sites like Facebook Marketplace that need it. If the report falls short of the goal, the main agent sends the work back with a note on what's missing.
 
-Repeating jobs work the same way, but on a timer. Dashes keeps the schedule itself and starts a new worker each time a job is due, with the files and notes from the last run. No agent runs in between. If the server was off, the job runs once when Dashes is back.
+If you want something watched or done regularly, it becomes a repeating job. Dashes keeps the schedule itself and starts a new worker each time the job is due, with the files and notes from the last run. No agent runs in between. That worker is in charge of the job. It decides what's worth telling the main agent, and when there is a lot to go through it splits the work between helpers, three at a time, and later ones get what earlier ones learned. If the server was off, the job runs once when Dashes is back.
+
+You can ask what a job has got through and what it has cost.
 
 Messages, jobs, schedules and reports are stored in SQLite, so everything picks up again after a crash or restart.
 
-Pi runs on the server, but a worker's shell commands run in its container. The container has that job's files and access to the public web. It can't reach the server's files, your local network or other jobs. It can upload anything it has, so don't put passwords in a task.
+Pi or OpenCode runs on the server, but a worker's shell commands run in its container. The container has that job's files and access to the public web. It can't reach the server's files, your local network or other jobs. It can upload anything it has, so don't put passwords in a task.
 
 There is no spending limit yet. That and other planned work is in the [roadmap](ROADMAP.md).
 

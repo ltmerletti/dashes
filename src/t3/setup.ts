@@ -6,7 +6,7 @@ import * as shape from './schemas.js'
 
 const REQUEST_TIMEOUT_MS = 30_000
 
-export interface PiProvider {
+export interface AgentProvider {
   id: string
   name: string
   models: string[]
@@ -49,12 +49,12 @@ export class T3Setup {
     }, signal)
   }
 
-  /** Pi provider entries that are working and list at least one model. */
-  piProviders(signal?: AbortSignal): Promise<PiProvider[]> {
+  /** Provider entries for this agent that are working and list at least one model. */
+  providers(driver: string, signal?: AbortSignal): Promise<AgentProvider[]> {
     return this.#call(async (options) => {
       const { providers } = await this.#mcp.call(shape.capabilities, 'orchestrator_capabilities', {}, options)
       return providers
-        .filter(({ driverKind, models }) => driverKind === 'pi' && models.length > 0)
+        .filter(({ driverKind, models }) => driverKind === driver && models.length > 0)
         .map(({ providerInstanceId, displayName, models }) => ({
           id: providerInstanceId,
           name: displayName ?? providerInstanceId,

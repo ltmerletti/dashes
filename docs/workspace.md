@@ -4,15 +4,25 @@
 
 ## Build the worker image
 
-`sandbox/worker.Dockerfile` builds `dashes-worker:dev` on top of pinned `python:3.13.16-alpine3.24` with pinned Alpine packages (`bash`, `ca-certificates`, `coreutils`, `curl`, `diffutils`, `findutils`, `gawk`, `git`, `grep`, `gzip`, `jq`, `less`, `nodejs` 24 LTS, `patch`, `procps-ng`, `sed`, `tar`, `unzip`), non-root user `1000:1000`, `/usr/local/bin/python3`, `/bin/sleep`, and no declared volumes.
+`sandbox/worker.Dockerfile` builds `dashes-worker:dev` on top of pinned `python:3.13.16-alpine3.24` with pinned Alpine packages (`bash`, `ca-certificates`, `coreutils`, `curl`, `diffutils`, `findutils`, `gawk`, `git`, `grep`, `gzip`, `jq`, `less`, `nodejs` 24 LTS, `npm`, `patch`, `procps-ng`, `sed`, `tar`, `unzip`), non-root user `1000:1000`, `/usr/local/bin/python3`, `/bin/sleep`, and no declared volumes.
 
 ```sh
 docker build --label dashes.workspace=true -t dashes-worker:dev -f sandbox/worker.Dockerfile sandbox
 ```
 
+It also has `mcp`, a small command for using MCP servers from the shell, so their tool descriptions stay out of the prompt until an agent wants them:
+
+```sh
+mcp search github                          # find servers in the public registry
+mcp https://mcp.deepwiki.com/mcp           # list a server's tools
+mcp "npx -y PACKAGE" TOOL '{"a": 1}'       # call a tool
+```
+
+Servers that need a sign-in or key do not work yet. Packages fetched by `npx` are kept with the Job's files.
+
 ## The browser image
 
-`sandbox/browser.Dockerfile` has the same tools on Debian, plus Google Chrome, `playwright-core` and the `browse` command.
+`sandbox/browser.Dockerfile` has the same tools on Debian, plus Google Chrome, `playwright-core` and the `browse` command. It has `mcp` too.
 
 ```sh
 docker build --label dashes.workspace=true -t dashes-browser:dev -f sandbox/browser.Dockerfile sandbox
@@ -98,7 +108,7 @@ Pass `egress: true` or an `EgressOptions` object to allow public HTTP/HTTPS thro
 
 Architecture and safeguards:
 
-- Each run creates a dedicated `--internal` Docker network in isolated gateway mode (Docker Engine 27.1 or newer). `--internal` alone still lets a container reach any service listening on the Docker host. The network is labeled `dashes.workspace=true`. The worker container attaches only to that network and receives `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, and `https_proxy` pointing to the proxy container's IP on port `3128`. No `NO_PROXY` is set.
+- Each run creates a dedicated `--internal` Docker network in isolated gateway mode (Docker Engine 27.1 or newer). `--internal` alone still lets a container reach any service listening on the Docker host. The network is labeled `dashes.workspace=true`. The worker container attaches only to that network and receives `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, and `https_proxy` pointing to the proxy container's IP on port `3128`. `NO_PROXY` covers only `127.0.0.1` and `localhost`, which are the container itself, and `NODE_USE_ENV_PROXY` makes Node's `fetch` use the proxy.
 - The proxy container runs non-root (`1000:1000`) with a read-only filesystem, all capabilities dropped, `no-new-privileges`, memory/swap/CPU/pids/nofile limits, and attaches to both the run's internal network and `outboundNetwork`. It rejects connections from outside the internal network subnet.
 - Supports `CONNECT` and plain HTTP (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`) on ports `80` and `443` only. Sends `Connection: close` upstream and limits plain HTTP to one request per connection so redirects and subsequent requests are re-validated.
 - Rejects blocked hostnames (`localhost`, `host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `metadata*`, `instance-data`, and `.localhost`, `.local`, `.internal`, `.localdomain`, `.home.arpa`, `.docker.internal` suffixes), resolves the hostname once via `socket.getaddrinfo`, refuses if any returned address is non-public, and connects directly to the validated numeric IP (preventing DNS rebinding).

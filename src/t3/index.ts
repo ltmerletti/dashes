@@ -18,7 +18,7 @@ export {
   type T3LoginErrorCode,
   type T3LoginOptions,
 } from './login.js'
-export { T3Setup, type PiProvider } from './setup.js'
+export { T3Setup, type AgentProvider } from './setup.js'
 
 const MODE_RANK = ['approval-required', 'auto-accept-edits', 'auto', 'full-access']
 const PRINTABLE_ID = /^[\x21-\x7e]{1,200}$/
@@ -153,7 +153,10 @@ export class T3Runtime {
     )
     const provider = providers.find((candidate) => candidate.providerInstanceId === model.instanceId)
     if (provider === undefined) probeFailed(`T3 has no provider instance ${model.instanceId}`)
-    if (provider.driverKind !== 'pi') probeFailed(`${model.instanceId} runs ${provider.driverKind}, not pi`)
+    const { driver } = this.#config
+    if (provider.driverKind !== driver) {
+      probeFailed(`${model.instanceId} runs ${provider.driverKind}, not ${driver}`)
+    }
     if (!provider.models.some((candidate) => candidate.id === model.model)) {
       probeFailed(`${model.instanceId} does not list model ${model.model}`)
     }
@@ -220,7 +223,7 @@ export class T3Runtime {
         // Without an explicit root, a project default could start the thread in a Git worktree.
         ...(projectId === undefined ? { scratch: true } : { projectId, workspaceStrategy: { type: 'root' } }),
         // A fixed title avoids an extra model request for a generated one.
-        title: `Dashes ${label} ${input.requestId}`,
+        title: input.title ?? `Dashes ${label}`,
         modelSelection: modelSelection(role),
         runtimeMode: role.runtimeMode,
         interactionMode: 'default',

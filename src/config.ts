@@ -20,11 +20,15 @@ export const settings = z.strictObject({
   mainProject: project,
   /** One project per worker that may run at the same time. */
   workerProjects: z.array(project).min(1).max(8),
-  /** The T3 Pi provider entry whose binary path is the Dashes launcher. */
+  /** One per helper that may run at the same time, shared by every Job that has them. */
+  helperProjects: z.array(project).max(8).default([]),
+  /** What runs the agents. */
+  agent: z.enum(['pi', 'opencode']).default('pi'),
+  /** The real program that the launcher starts. */
+  agentBinary: path,
+  /** The T3 provider entry whose binary path is the Dashes launcher. */
   provider: id,
   model: id,
-  /** The real Pi that the launcher starts. */
-  piBinary: path,
   timezone: z.string().refine((name) => {
     try {
       return !!new Intl.DateTimeFormat('en', { timeZone: name })

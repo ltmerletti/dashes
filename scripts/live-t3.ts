@@ -1,7 +1,7 @@
 /**
  * Runs a throwaway T3 server, signs Dashes in to it, and writes a ready DASHES_HOME.
  *
- *   node scripts/live-t3.ts --base DIR --home DIR --pi FILE --model ID [options]
+ *   node scripts/live-t3.ts --base DIR --home DIR (--pi | --opencode) FILE --model ID [options]
  *
  * It stays in the foreground until Ctrl-C or SIGTERM, then stops the server. See docs/t3.md.
  */
@@ -41,7 +41,7 @@ const { loginToT3, T3LoginError, T3RuntimeError } = (await import(
 )) as typeof import('../src/t3/index.js')
 
 const VERSION = '0.1.17'
-const INSTANCE = 'pi-dashes'
+const INSTANCE = 'dashes-agent'
 /** Everything T3 0.1.17 would otherwise start or probe with this Mac's own sign-ins. */
 const OTHER_DRIVERS = [
   'antigravity',
@@ -61,14 +61,15 @@ const FULL_ACCESS_SCOPES = [
   'settings:write',
   'source-control:write',
 ]
-const usage = `node scripts/live-t3.ts --base DIR --home DIR --pi FILE --model ID [options]
+const usage = `node scripts/live-t3.ts --base DIR --home DIR (--pi | --opencode) FILE --model ID [options]
 
   --base DIR        Private folder for the server, its downloads and its projects
   --home DIR        New DASHES_HOME to set up
   --pi FILE         Absolute path of the real Pi binary, which the Dashes launcher starts
-  --model ID        Model that Pi lists
+  --opencode FILE   The same for OpenCode
+  --model ID        Model that it lists
   --workers N       Worker projects (default 2)
-  --pi-env NAME[=V] Environment for Pi. NAME alone copies it from this shell. Repeatable`
+  --env NAME[=V]    Environment for it. NAME alone copies it from this shell. Repeatable`
 
 class Failure extends Error {}
 
@@ -77,9 +78,10 @@ const { values: flags } = parseArgs({
     base: { type: 'string' },
     home: { type: 'string' },
     pi: { type: 'string' },
+    opencode: { type: 'string' },
     model: { type: 'string' },
     workers: { type: 'string', default: '2' },
-    'pi-env': { type: 'string', multiple: true, default: [] },
+    env: { type: 'string', multiple: true, default: [] },
     help: { type: 'boolean', default: false },
   },
 })
@@ -92,12 +94,14 @@ process.on('SIGHUP', () => stop.abort())
 process.umask(0o077)
 
 async function main(): Promise<void> {
-  const { base: baseFlag, home, pi, model } = flags
+  const { base: baseFlag, home, model } = flags
+  const agent = flags.opencode ? 'opencode' : 'pi'
+  const binary = flags[agent]
   const workers = Number(flags.workers)
-  if (!baseFlag || !home || !pi || !model || !Number.isInteger(workers) || workers < 1) {
+  if (!baseFlag || !home || !binary || !model || !Number.isInteger(workers) || workers < 1) {
     throw new Failure(usage)
   }
-  if (resolve(pi) !== pi || !existsSync(pi)) throw new Failure('--pi needs the absolute path of a file')
+  if (resolve(binary) !== binary || !existsSync(binary)) throw new Failure(`--${agent} needs the absolute path of a file`)
   const base = throwawayFolder(baseFlag)
 
   process.env.DASHES_HOME = home
@@ -114,7 +118,7 @@ async function main(): Promise<void> {
   const serverHome = join(run, 'home')
   mkdirSync(join(data, 'userdata'), { recursive: true })
   mkdirSync(serverHome)
-  writeFileSync(join(data, 'userdata', 'settings.json'), JSON.stringify(serverSettings(installLauncher(dashesHome, pi), sessionsFolder(dashesHome), model), null, 2))
+  writeFileSync(join(data, 'userdata', 'settings.json'), JSON.stringify(serverSettings(agent, installLauncher(dashesHome, agent, binary), sessionsFolder(dashesHome), model), null, 2))
 
   const t3 = new T3Cli(cli, data, serverHome)
   t3.install()
@@ -141,7 +145,8 @@ async function main(): Promise<void> {
       {
         endpoint,
         token: login.token,
-        piBinary: pi,
+        agent,
+        agentBinary: binary,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         workers,
         chooseProvider: async () => ({ provider: INSTANCE, model }),
@@ -174,29 +179,30 @@ function inside(path: string, folder: string): boolean {
   return path === folder || path.startsWith(folder.endsWith(sep) ? folder : folder + sep)
 }
 
-function serverSettings(binaryPath: string, sessions: string, model: string) {
+function serverSettings(driver: string, binaryPath: string, sessions: string, model: string) {
   const off = OTHER_DRIVERS.map((driver) => [driver, { driver, enabled: false, usageAccess: 'denied' }])
-  // T3 itself runs with an empty home folder. Pi needs the real one for its own profile, and this
+  // T3 itself runs with an empty home folder. The agent needs the real one for its own sign-in, and this
   // shell's PATH, because T3 rebuilds its own from the login shell of that empty home.
   const environment = new Map([
     ['HOME', homedir()],
     ['PATH', process.env.PATH ?? ''],
     ['PI_CODING_AGENT_SESSION_DIR', sessions],
   ])
-  for (const entry of flags['pi-env']) {
+  for (const entry of flags.env) {
     const [name, ...rest] = entry.split('=')
     const value = rest.length > 0 ? rest.join('=') : process.env[name]
-    if (value === undefined) throw new Failure(`--pi-env ${name} is not set in this shell`)
+    if (value === undefined) throw new Failure(`--env ${name} is not set in this shell`)
     environment.set(name, value)
   }
   return {
     providerInstances: {
       ...Object.fromEntries(off),
       [INSTANCE]: {
-        driver: 'pi',
-        displayName: 'Dashes test Pi',
+        driver,
+        displayName: 'Dashes test agent',
         enabled: true,
-        usageAccess: 'allowed',
+        // OpenCode keeps one history for everything, and the owner's own use is none of this server's business.
+        usageAccess: driver === 'pi' ? 'allowed' : 'denied',
         environment: [...environment].map(([name, value]) => ({ name, value })),
         config: { binaryPath },
       },

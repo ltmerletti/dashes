@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 
 /**
- * Tells the launcher which profile a T3 project folder has right now. The main folder always gives the
+ * Tells the launcher, or the OpenCode plugin, which profile a T3 project folder has right now. The main folder always gives the
  * main profile. A worker folder is a reusable slot that only works while Dashes has a run open in it.
  */
 const socket = z.string().refine(isAbsolute)
@@ -20,6 +20,15 @@ export const binding = z.discriminatedUnion('role', [
   z.strictObject({ role: z.literal('worker'), tools, toolSocket: socket, workspaceSocket: socket }),
 ])
 export type Binding = z.infer<typeof binding>
+
+/**
+ * How an OpenCode session shows which T3 thread it belongs to. T3 names its server in that session after
+ * a hash of the thread ID, and the ID itself is never there. Taken from T3 0.1.17.
+ */
+export const sessionThread = (threadId: string) =>
+  't3-code-' + createHash('sha256').update(threadId).digest('hex').slice(0, 16)
+export const isThread = (seen: string | undefined, threadId: string | undefined) =>
+  seen !== undefined && threadId !== undefined && (seen === threadId || seen === sessionThread(threadId))
 
 const directory = (home: string) => join(home, 'bindings')
 const fileFor = (home: string, folder: string) =>
@@ -62,7 +71,7 @@ function readOwner(file: string) {
 }
 
 /**
- * Called by the launcher. The first thread to arrive owns a worker binding. Only that thread can attach
+ * Called where the agent runs. The first thread to arrive owns a worker binding. Only that thread can attach
  * again, so an old thread reopened in a reused slot cannot enter the current run's sandbox.
  */
 export function claimBinding(home: string, folder: string, threadId: string): Binding {

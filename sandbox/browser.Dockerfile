@@ -4,6 +4,9 @@ FROM node:24.24.0-trixie-slim AS node
 WORKDIR /opt/browser
 COPY browser/package.json browser/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts
+WORKDIR /opt/mcp
+COPY mcp/package.json mcp/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
 
 FROM python:3.13.16-slim-trixie
 # Google keeps only the current Chrome, and an old one stands out, so this is not pinned.
@@ -22,10 +25,18 @@ RUN chmod 644 /etc/apt/keyrings/google.asc \
     && chown 1000:1000 /workspace
 
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 COPY --from=node /opt/browser/node_modules /opt/browser/node_modules
+COPY --from=node /opt/mcp/node_modules /opt/mcp/node_modules
 COPY browser/browse.js browser/package.json /opt/browser/
-RUN ln -s /opt/browser/browse.js /usr/local/bin/browse
+COPY mcp/mcp.js /opt/mcp/
+RUN chmod 755 /opt/mcp/mcp.js \
+    && ln -s /opt/browser/browse.js /usr/local/bin/browse \
+    && ln -s /opt/mcp/mcp.js /usr/local/bin/mcp \
+    && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 ENV NODE_PATH=/opt/browser/node_modules:/opt
+ENV npm_config_update_notifier=false
 WORKDIR /workspace
 USER 1000:1000

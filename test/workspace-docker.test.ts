@@ -80,7 +80,7 @@ describe.runIf(enabled)('Docker worker isolation', () => {
       ])
       expect(markers).toEqual(['a', 'b'])
       await expect(a.execute({ op: 'read', path: '../job-b.tar' })).rejects.toThrow()
-      await expect(b.execute({ op: 'read', path: '/workspace/only-a' })).rejects.toThrow()
+      await expect(b.execute({ op: 'read', path: '/workspaces/only-a' })).rejects.toThrow()
       await shell(a, 'ln -s /etc os-files')
       expect((await a.execute({ op: 'read', path: 'os-files/passwd' })).exitCode).not.toBe(0)
       await shell(a, 'rm os-files')
@@ -331,7 +331,7 @@ describe.runIf(enabled)('Docker worker isolation', () => {
       for (const target of deniedTargets) {
         const res = await a.execute({
           op: 'shell',
-          command: `curl -sS -o /tmp/deny.out -w '%{http_code}' --max-time 5 '${target}'`,
+          command: `curl --noproxy '' -sS -o /tmp/deny.out -w '%{http_code}' --max-time 5 '${target}'`,
         })
         if (target.startsWith('https://')) {
           expect(res.exitCode, `expected CONNECT denial for ${target}`).not.toBe(0)

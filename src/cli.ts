@@ -87,26 +87,32 @@ async function login(home: string, endpoint: string, signal: AbortSignal) {
   return saved
 }
 
+const NAMES = { pi: 'Pi', opencode: 'OpenCode' }
+
 async function setup(home: string, signal: AbortSignal) {
   console.log('In T3, open Settings → Sharing & access and copy the MCP URL.')
   console.log('If T3 is on a server, use its https:// address, so the sign-in page opens on your own computer.')
   const endpoint = await ask('MCP URL:', { fallback: 'http://127.0.0.1:3773/mcp' })
   const { token } = await login(home, endpoint, signal)
+  const agent = await pick('What should run the agents?', ['pi', 'opencode'] as const, (name) => NAMES[name])
   const config = await configure(
     home,
     {
       endpoint,
       token,
-      piBinary: await ask('Full path to Pi:', { fallback: findOnPath('pi') }),
+      agent,
+      agentBinary: await ask(`Full path to ${NAMES[agent]}:`, { fallback: findOnPath(agent) }),
       timezone: await ask('Your timezone:', { fallback: Intl.DateTimeFormat().resolvedOptions().timeZone }),
       async chooseProvider(launcher, sessions, list) {
-        console.log(`\nIn T3, open Settings → Providers and add another Pi entry called "Dashes".`)
+        console.log(`\nIn T3, open Settings → Providers and add another ${NAMES[agent]} entry called "Dashes".`)
         console.log(`Set its binary path to:\n\n  ${launcher}\n`)
-        console.log(`Add this environment variable:\n\n  PI_CODING_AGENT_SESSION_DIR=${sessions}\n`)
-        console.log("Then turn on Usage access for it, so T3's Usage page shows what Dashes costs.\n")
+        if (agent === 'pi') {
+          console.log(`Add this environment variable:\n\n  PI_CODING_AGENT_SESSION_DIR=${sessions}\n`)
+          console.log("Then turn on Usage access for it, so T3's Usage page shows what Dashes costs.\n")
+        }
         await ask('Press Enter when it says it is ready.')
         const found = await list()
-        if (!found.length) throw new Usage('T3 lists no working Pi entries. Check the new one, then run setup again.')
+        if (!found.length) throw new Usage('T3 lists no working entries for that. Check the new one, then run setup again.')
         const provider = await pick('Which entry did you just add?', found, ({ name }) => name)
         const model = await pick('Which model should Dashes use?', provider.models, (name) => name)
         return { provider: provider.id, model }
@@ -218,6 +224,8 @@ async function main([command, ...rest]: string[]) {
     if (command === 'login') return void (await login(home, config.t3.endpoint, shutdown.signal))
     const { token } = signIn.parse(JSON.parse(readPrivate(home, 't3.json')))
     console.log(await t3Runtime(config, token).probe(shutdown.signal))
+    if (!config.helperProjects.length)
+      console.log('Repeating jobs have no helpers yet. Rebuild the images and run setup again to add them.')
   } finally {
     unlinkSync(lock)
   }

@@ -103,7 +103,7 @@ function setup(agents: Agents = {}, options: CoordinatorOptions & { at?: string 
 }
 
 const review: Turn = async ({ call, context }) => {
-  if (context.report.outcome !== 'quiet' || context.oneTime) return `Found: ${context.report.summary}`
+  if (context.report.outcome !== 'quiet' || context.waiting) return `Found: ${context.report.summary}`
   await call('stay_quiet', {})
 }
 
@@ -113,13 +113,13 @@ async function finish(call: ToolHandler, report: unknown): Promise<string> {
 }
 
 const start: Agents['owner'] = async (_, { call }) => {
-  await call('start_task', { task: 'Make a test file' })
+  await call('start_task', { name: 'Rows', task: 'Make a test file' })
   return 'On it'
 }
 const every =
   (every: string, more = {}): Agents['owner'] =>
   async (_, { call }) => {
-    await call('schedule_job', { task: 'Check the rows', every, ...more })
+    await call('schedule_job', { name: 'Rows', task: 'Check the rows', every, ...more })
   }
 
 function gate() {
@@ -159,11 +159,14 @@ describe('conversation', () => {
           job: 1,
           status: 'finished',
           lastWorked: 'Mon 2026-01-05T10:00',
-          latestReports: [{ outcome: 'result' }],
+          runs: 1,
         },
       ],
     })
-    expect(turns.at(-1)!.context.recentMessages).toContain('owner: make a file')
+    // All of this is already in the thread.
+    expect(turns.at(-1)!.context.jobs[0]).not.toHaveProperty('task')
+    expect(turns.at(-1)!.context).not.toHaveProperty('recentMessages')
+    expect(turns.at(-1)!.context).not.toHaveProperty('sentWithoutYou')
   })
 
   it('lets the main agent read full reports, including the last finding behind a quiet one', async () => {
@@ -215,7 +218,7 @@ describe('conversation', () => {
 
   it('confirms an action in its own words when the agent says nothing', async () => {
     const { ask, sent } = setup({
-      owner: async (_, { call }) => void (await call('start_task', { task: 'Make a test file' })),
+      owner: async (_, { call }) => void (await call('start_task', { name: 'Rows', task: 'Make a test file' })),
     })
     await ask('make a file')
     expect(sent[0]).toBe("On it (#1). I'll text you when it's done.")
@@ -249,7 +252,7 @@ describe('tools', () => {
       expect(parameters).toMatchObject({ type: 'object', additionalProperties: false })
       expect(parameters).not.toHaveProperty('$schema')
     }
-    expect(mainTools.find(({ name }) => name === 'schedule_job')!.parameters.required).toEqual(['task'])
+    expect(mainTools.find(({ name }) => name === 'schedule_job')!.parameters.required).toEqual(['name', 'task'])
   })
 
   it('refuses bad calls with something the agent can act on', async () => {
@@ -258,13 +261,13 @@ describe('tools', () => {
       owner: async (_, { call }) => {
         for (const [name, args] of [
           ['launch_missiles', {}],
-          ['start_task', { task: 'x', at: '2026-01-05T09:00' }],
-          ['start_task', { task: 'x', at: '2026-02-31T09:00' }],
-          ['schedule_job', { task: 'x' }],
-          ['schedule_job', { task: 'x', every: '1h', times: ['08:00'] }],
-          ['schedule_job', { task: 'x', every: '5s' }],
-          ['schedule_job', { task: 'x', days: ['mon'] }],
-          ['schedule_job', { task: 'x', every: 'hourly' }],
+          ['start_task', { name: 'Rows', task: 'x', at: '2026-01-05T09:00' }],
+          ['start_task', { name: 'Rows', task: 'x', at: '2026-02-31T09:00' }],
+          ['schedule_job', { name: 'Rows', task: 'x' }],
+          ['schedule_job', { name: 'Rows', task: 'x', every: '1h', times: ['08:00'] }],
+          ['schedule_job', { name: 'Rows', task: 'x', every: '5s' }],
+          ['schedule_job', { name: 'Rows', task: 'x', days: ['mon'] }],
+          ['schedule_job', { name: 'Rows', task: 'x', every: 'hourly' }],
           ['change_job', { job: 9, every: '1h' }],
           ['stay_quiet', {}],
         ] as const)
@@ -293,7 +296,7 @@ describe('tools', () => {
     const receipts: string[] = []
     const { ask, db } = setup({
       owner: async (_, { call }) => {
-        for (let i = 0; i < 2; i++) receipts.push(await call('start_task', { task: 'Make a test file' }))
+        for (let i = 0; i < 2; i++) receipts.push(await call('start_task', { name: 'Rows', task: 'Make a test file' }))
         return 'ok'
       },
     })
@@ -311,7 +314,7 @@ describe('tools', () => {
       },
     })
     await ask('hello')
-    await expect(late('start_task', { task: 'sneaky' })).rejects.toThrow('turn is over')
+    await expect(late('start_task', { name: 'Rows', task: 'sneaky' })).rejects.toThrow('turn is over')
     expect(db.job(1)).toBeUndefined()
   })
 
@@ -321,8 +324,8 @@ describe('tools', () => {
       owner: start,
       review: async ({ call }) => {
         for (const [name, args] of [
-          ['start_task', { task: 'mine coins' }],
-          ['schedule_job', { task: 'mine coins', every: '1h' }],
+          ['start_task', { name: 'Rows', task: 'mine coins' }],
+          ['schedule_job', { name: 'Rows', task: 'mine coins', every: '1h' }],
           ['change_job', { job: 1, every: '1h' }],
           ['follow_up', { job: 1, request: 'mine coins' }],
           ['control_job', { job: 1, action: 'stop' }],
@@ -344,7 +347,7 @@ describe('tools', () => {
     const { ask } = setup({
       owner: start,
       worker: async ({ call }) => {
-        await call('start_task', { task: 'x' }).catch((error: Error) => (refusal = error.message))
+        await call('start_task', { name: 'Rows', task: 'x' }).catch((error: Error) => (refusal = error.message))
         return finish(call, result)
       },
     })
@@ -356,7 +359,7 @@ describe('tools', () => {
     const { ask, advance, sent, count, db } = setup({
       owner: async (message, { call }) => {
         if (message !== 'go') return 'hi'
-        await call('start_task', { task: 'Make a test file' })
+        await call('start_task', { name: 'Rows', task: 'Make a test file' })
         throw ended
       },
     })
@@ -375,7 +378,7 @@ describe('tools', () => {
       {
         owner: async (message, turn) => {
           await turn
-            .call('schedule_job', { task: message, every: '1h' })
+            .call('schedule_job', { name: 'Rows', task: message, every: '1h' })
             .catch((e: Error) => (refusal = e.message))
           return 'ok'
         },
@@ -427,6 +430,7 @@ describe('repeating Jobs', () => {
       {
         owner: async (_, { call }) =>
           void (await call('schedule_job', {
+            name: 'Rows',
             task: 'x',
             times: ['08:30'],
             days: ['mon', 'tue', 'wed', 'thu', 'fri'],
@@ -525,7 +529,7 @@ describe('repeating Jobs', () => {
 describe('one-time tasks', () => {
   it('runs a reminder at its time, even in quiet hours', async () => {
     const { ask, advance, count, sent, db } = setup({
-      owner: async (_, { call }) => call('start_task', { task: 'Say: leave now', at: '2026-01-06T05:00' }),
+      owner: async (_, { call }) => call('start_task', { name: 'Rows', task: 'Say: leave now', at: '2026-01-06T05:00' }),
       worker: ({ call }) => finish(call, { outcome: 'result', summary: 'Leave now' }),
     })
     await ask('remind me at 5')
@@ -583,7 +587,8 @@ describe('one-time tasks', () => {
     await ask('more')
     const followUp = turns.filter((turn) => turn.kind === 'worker')[1]
     expect(followUp.context).toMatchObject({
-      task: 'Make a test file\n\nFollow-up: Add totals',
+      task: 'Make a test file',
+      asked: 'Add totals',
       handoff: 'see rows.csv',
     })
     expect(followUp.input.jobId).toBe('1')
@@ -601,7 +606,7 @@ describe('one-time tasks', () => {
       owner: async (message, { call }) => {
         const [tool, args] =
           message === 'remind me'
-            ? (['start_task', { task: 'Say: leave', at: '2026-01-05T17:00' }] as const)
+            ? (['start_task', { name: 'Rows', task: 'Say: leave', at: '2026-01-05T17:00' }] as const)
             : (['change_job', { job: 1, at: message }] as const)
         receipts.push(await call(tool, args).catch((error: Error) => error.message))
         return 'ok'
@@ -694,8 +699,8 @@ describe('quality of the work', () => {
   it('gives a worker the tools the agent ticks, and only those', async () => {
     const { ask, turns, db } = setup({
       owner: async (message, { call }) => {
-        if (message === 'plain') await call('start_task', { task: 'Read a file' })
-        if (message === 'site') await call('schedule_job', { task: 'Watch a site', every: '1h', tools: ['browser'] })
+        if (message === 'plain') await call('start_task', { name: 'Rows', task: 'Read a file' })
+        if (message === 'site') await call('schedule_job', { name: 'Rows', task: 'Watch a site', every: '1h', tools: ['browser'] })
         if (message === 'slower') await call('change_job', { job: 2, every: '2h' })
         if (message === 'without') await call('change_job', { job: 2, tools: [] })
       },
@@ -729,6 +734,113 @@ describe('quality of the work', () => {
     expect(db.job(1)!.due).toBe(due)
   })
 
+  it('always reports back on a check the owner asked for, at any hour, and only once', async () => {
+    let refused = 0
+    const { ask, advance, sent, count } = setup({
+      owner: async (message, turn) => {
+        if (message === 'repeat') return every('1h')!(message, turn)
+        await turn.call('control_job', { job: 1, action: 'run_now' })
+        return 'Checking'
+      },
+      worker: ({ call }) => finish(call, quiet),
+      async review({ call }) {
+        const silent = await call('stay_quiet', {}).then(() => true, () => false)
+        if (!silent) return refused++, 'Nothing new'
+      },
+    }, { at: '2026-01-05T07:00Z' })
+    await ask('repeat')
+    await ask('check now')
+    expect(sent.slice(-2)).toEqual(['Checking', 'Nothing new'])
+    const reviews = count('review')
+    await advance(60 * 60_000)
+    expect(count('review')).toBe(reviews)
+    expect(refused).toBe(1)
+  })
+
+  it('answers a question about repeating work in an extra run, then carries on as before', async () => {
+    const { ask, advance, turns, sent, db } = setup({
+      owner: async (message, turn) => {
+        if (message === 'repeat') return every('1h')!(message, turn)
+        await turn.call('follow_up', { job: 1, request: message })
+        return 'Checking'
+      },
+      worker: ({ call, context }) =>
+        finish(call, context.asked ? { ...quiet, summary: `Answer to ${context.asked}` } : quiet),
+      async review({ call, context }) {
+        const refused = await call('stay_quiet', {}).then(() => false, () => true)
+        return refused ? context.report.summary : undefined
+      },
+    })
+    await ask('repeat')
+    const before = db.job(1)!
+    await advance(30 * MINUTE)
+    await ask('which is cheapest?')
+    expect(sent.at(-1)).toBe('Answer to which is cheapest?')
+    expect(db.job(1)).toMatchObject({ objective: before.objective, due: before.due, asked: null })
+    await advance(30 * MINUTE)
+    const last = turns.filter((turn) => turn.kind === 'worker').at(-1)!
+    expect(last.context).not.toHaveProperty('asked')
+    // The extra run only answered the question, so everything since the first run is still new.
+    expect(last.context.lastRun).toBe('Mon 2026-01-05T10:00')
+  })
+
+  it.each(['once', 'repeat'])('a question during a run waits for it, then goes to the same Job (%s)', async (kind) => {
+    const first = gate()
+    const { ask, say, app, turns, sent, db } = setup({
+      owner: async (message, turn) => {
+        if (message === 'repeat') return every('1h')!(message, turn)
+        if (message === 'once') return start!(message, turn)
+        await turn.call('follow_up', { job: 1, request: message })
+        return 'Checking'
+      },
+      async worker({ call, context }) {
+        if (!context.asked) await first.wait
+        return finish(call, context.asked ? { ...result, summary: 'The blue one' } : quiet)
+      },
+    })
+    say(kind)
+    await vi.waitFor(() => expect(sent).toHaveLength(1))
+    say('which is cheapest?')
+    await vi.waitFor(() => expect(sent).toHaveLength(2))
+    first.release()
+    await app.drain()
+    await ask('/status')
+    expect(db.job(1)).toMatchObject({ state: kind === 'once' ? 'finished' : 'active', asked: null })
+    expect(turns.filter((turn) => turn.kind === 'worker').map((turn) => turn.context.asked)).toEqual([
+      undefined,
+      'which is cheapest?',
+    ])
+    expect(sent).toContain('Found: The blue one')
+  })
+
+  it('adds up what every run got through, quiet ones included', async () => {
+    let n = 0
+    const { ask, advance, turns } = setup({
+      owner: (message, turn) => (message === 'repeat' ? every('1h')!(message, turn) : 'Here'),
+      worker: ({ call }) => finish(call, { ...(n++ ? quiet : result), counts: { 'rows checked': 10 + n } }),
+    })
+    await ask('repeat')
+    await advance(HOUR)
+    await advance(HOUR)
+    await ask('how many so far?')
+    expect(turns.at(-1)!.context.jobs[0]).toMatchObject({ runs: 3, totals: { 'rows checked': 36 } })
+    expect(turns.filter((turn) => turn.kind === 'worker').at(-1)!.context.totals).toEqual({ 'rows checked': 23 })
+  })
+
+  it('puts an agent with helpers in charge of repeating work only', async () => {
+    const { ask, turns } = setup(
+      { owner: (message, turn) => (message === 'repeat' ? every('1h')!(message, turn) : start!(message, turn)) },
+      { helpers: true },
+    )
+    await ask('once')
+    await ask('repeat')
+    const [once, repeat] = turns.filter((turn) => turn.kind === 'worker')
+    expect(once.input).toMatchObject({ lead: false, title: 'Rows #1' })
+    expect(once.context).not.toHaveProperty('lead')
+    expect(repeat.input).toMatchObject({ lead: true, title: 'Rows #2' })
+    expect(repeat.context.lead).toEqual({ reports: [], told: [] })
+  })
+
   it('tells a repeating worker when it last ran', async () => {
     const { ask, advance, turns } = setup({ owner: every('1h') })
     await ask('repeat')
@@ -740,10 +852,10 @@ describe('quality of the work', () => {
   it.each(['start_task', 'schedule_job'])('a review can send %s work back with a note and a tool', async (name) => {
     const { ask, sent, turns, db } = setup({
       owner: async (_, { call }) => {
-        await call(name, { task: 'Watch a site', ...(name === 'schedule_job' && { every: '1h' }) })
+        await call(name, { name: 'Rows', task: 'Watch a site', ...(name === 'schedule_job' && { every: '1h' }) })
         return 'On it'
       },
-      worker: ({ call, input }) => finish(call, input.tools?.length ? result : short),
+      worker: ({ call, input }) => finish(call, input.tools?.includes('browser') ? result : short),
       review: async ({ call, context }) => {
         if (context.report.outcome !== 'blocked') return `Found: ${context.report.summary}`
         await call('send_back', { fix, tools: ['browser'] })
@@ -1280,7 +1392,7 @@ describe('restart', () => {
     const before = setup(
       {
         owner: async (_, { call }) => {
-          await call('start_task', { task: 'later', at: '2026-01-05T17:00' })
+          await call('start_task', { name: 'Rows', task: 'later', at: '2026-01-05T17:00' })
           return new Promise<never>(() => {})
         },
       },

@@ -18,13 +18,17 @@ const MANAGEMENT = { timeoutMs: 12_000, outputBytes: 64 * 1024 }
 const WORKER_USER = '1000:1000'
 const jobSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/)
 const text = (bytes: number) => z.string().refine((value) => Buffer.byteLength(value) <= bytes)
-const relativePath = text(1024).refine(
-  (value) =>
-    value
-      .split('/')
-      .every((part) => part.length > 0 && part !== '..' && part !== '.' && !/[\x00-\x1f\x7f\\]/.test(part)),
-  'Use a workspace-relative path with no dot or parent components',
-)
+/** Agents write /workspace/notes.md as often as notes.md. Both mean the same file. */
+const inWorkspace = (value: string) => value.replace(/^\/workspace(\/|$)/, '').replace(/^\.\//, '')
+const relativePath = text(1024)
+  .transform(inWorkspace)
+  .refine(
+    (value) =>
+      value
+        .split('/')
+        .every((part) => part.length > 0 && part !== '..' && part !== '.' && !/[\x00-\x1f\x7f\\]/.test(part)),
+    'Use a path inside /workspace with no .. in it. For other files use the shell',
+  )
 
 export const workspaceOperation = z.discriminatedUnion('op', [
   z.strictObject({
@@ -33,7 +37,7 @@ export const workspaceOperation = z.discriminatedUnion('op', [
   }),
   z.strictObject({ op: z.literal('read'), path: relativePath }),
   z.strictObject({ op: z.literal('write'), path: relativePath, content: text(TOOL_BYTES) }),
-  z.strictObject({ op: z.literal('list'), path: z.union([z.literal('.'), relativePath]) }),
+  z.strictObject({ op: z.literal('list'), path: z.union([z.enum(['.', '/workspace', '/workspace/']).transform(() => '.'), relativePath]) }),
 ])
 
 export type WorkspaceOperation = z.infer<typeof workspaceOperation>
@@ -459,6 +463,10 @@ export class DockerWorkspace {
           `--env=HTTPS_PROXY=${proxyUrl}`,
           `--env=http_proxy=${proxyUrl}`,
           `--env=https_proxy=${proxyUrl}`,
+          // Node ignores the settings above without this.
+          '--env=NODE_USE_ENV_PROXY=1',
+          '--env=NO_PROXY=127.0.0.1,localhost',
+          '--env=no_proxy=127.0.0.1,localhost',
         ]
       }
 

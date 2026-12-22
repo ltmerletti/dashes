@@ -4,7 +4,7 @@ import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
-import type { WorkspaceRun } from '../src/workspace/docker-workspace.js'
+import { workspaceOperation, type WorkspaceRun } from '../src/workspace/docker-workspace.js'
 import { bindPiWorkspace, callPiWorkspace } from '../src/workspace/pi-binding.js'
 import workspaceExtension, { piWorkspaceArgs } from '../src/workspace/pi-extension.js'
 
@@ -181,3 +181,15 @@ test.runIf(Boolean(process.env.DASHES_PI_BINARY))(
   },
   15_000,
 )
+
+test('a path may start with /workspace, but not lead out of it', () => {
+  const path = (value: string) => {
+    const read = workspaceOperation.safeParse({ op: 'read', path: value })
+    return read.success && 'path' in read.data ? read.data.path : undefined
+  }
+  expect(path('/workspace/notes/a.md')).toBe('notes/a.md')
+  expect(path('./a.md')).toBe('a.md')
+  for (const outside of ['/etc/passwd', '/workspace/../etc/passwd', '../a', '/workspaces/a', '/workspace//etc'])
+    expect(path(outside)).toBeUndefined()
+  expect(workspaceOperation.parse({ op: 'list', path: '/workspace' })).toEqual({ op: 'list', path: '.' })
+})

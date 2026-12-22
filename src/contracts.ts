@@ -48,6 +48,10 @@ export interface TurnInput {
   jobId?: string
   /** For a worker. */
   tools?: WorkerTool[]
+  /** For a worker that is in charge of a repeating Job and has helpers. */
+  lead?: boolean
+  /** What the thread is called in T3. */
+  title?: string
 }
 
 /** What Dashes itself saw a worker do in its sandbox. The worker cannot edit this. */
@@ -62,6 +66,8 @@ export interface TurnResult {
   /** The agent's last message. Empty if it ended without one. */
   text: string
   activity?: Activity
+  /** In dollars, helpers included. Missing if it is not known. An error can carry it too. */
+  cost?: number
   /**
    * Present when the turn holds a workspace. The caller must call it exactly once, after checking the
    * report and Job revision and before committing the result. True saves the files for the next run,

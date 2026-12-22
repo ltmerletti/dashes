@@ -15,7 +15,12 @@ async function screen() {
   const args = ['-displayfd', '3', '-screen', '0', '1920x1080x24', '+extension', 'GLX', '-nolisten', 'tcp']
   const server = spawn('Xvfb', args, { stdio: ['ignore', 'ignore', 'ignore', 'pipe'] })
   const display = await new Promise((resolve, reject) => {
-    server.stdio[3].once('data', (data) => resolve(`:${data.toString().trim()}`))
+    let number = ''
+    // It can arrive in two parts, and closing the pipe before the newline kills the screen.
+    server.stdio[3].on('data', (data) => {
+      number += data
+      if (number.endsWith('\n')) resolve(`:${number.trim()}`)
+    })
     server.once('error', reject)
     server.once('exit', () => reject(new Error('The virtual screen did not start')))
   })

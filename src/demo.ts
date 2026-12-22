@@ -46,6 +46,7 @@ export async function demo(log: (line: string) => void = console.log) {
         return { ...main, text: 'All three sample rows match.' }
       if (input.threadId) return { ...main, text: "It's running. I'll text you what it finds." }
       await onTool('schedule_job', {
+        name: 'Sample CSV comparison',
         task: 'Compare the sample CSV files and report differences.',
         every: '1m',
       })

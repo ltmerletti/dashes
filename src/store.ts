@@ -22,12 +22,17 @@ export interface Job {
   fix: string | null
   /** Times in a row a review sent the work back. */
   redos: number
+  /** Null for Jobs from before they had names. */
+  name: string | null
+  /** A further request from the owner, until a run has dealt with it. */
+  asked: string | null
 }
 export interface Turn {
   id: number
   kind: 'owner' | 'worker' | 'review' | 'summary'
   job: number | null
   revision: number | null
+  /** What the owner wrote. For a worker, the further request to deal with instead of the whole task. */
   body: string
   reply_to: string | null
   input: string | null
@@ -98,6 +103,10 @@ const migrations = [
   ALTER TABLE jobs ADD COLUMN tools TEXT NOT NULL DEFAULT '[]';
   ALTER TABLE jobs ADD COLUMN fix TEXT;
   ALTER TABLE jobs ADD COLUMN redos INTEGER NOT NULL DEFAULT 0;`,
+
+  `ALTER TABLE jobs ADD COLUMN name TEXT;
+  ALTER TABLE jobs ADD COLUMN asked TEXT;
+  ALTER TABLE turns ADD COLUMN cost REAL;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */

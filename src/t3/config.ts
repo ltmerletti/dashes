@@ -4,7 +4,7 @@ const id = z.string().trim().min(1).max(512)
 const milliseconds = z.int().positive()
 
 const model = z.strictObject({
-  /** Provider instance from `orchestrator_capabilities`. The probe requires its driver to be `pi`. */
+  /** Provider instance from `orchestrator_capabilities`. The probe checks that it runs `driver`. */
   instanceId: id,
   model: id,
   options: z.record(id, z.union([id, z.boolean()])).optional(),
@@ -28,7 +28,7 @@ export const endpoint = z.url().refine((value) => {
 const configSchema = z
   .strictObject({
     /**
-     * - `sandboxed`: the Pi provider entry points at the Dashes launcher, which confines Pi. The
+     * - `sandboxed`: the provider entry points at the Dashes launcher, which confines the agent. The
      *   permission mode then defaults to `full-access`.
      * - `disposable-test`: this T3 installation holds no personal files, accounts or credentials.
      *   The permission mode defaults to `approval-required`.
@@ -36,6 +36,7 @@ const configSchema = z
     environment: z.enum(['sandboxed', 'disposable-test']),
     /** `environmentId` from `t3_environment_read`. A different environment is refused. */
     expectedEnvironmentId: id,
+    driver: z.enum(['pi', 'opencode']).default('pi'),
     endpoint,
     /** Access token from T3's MCP sign-in. T3 ties request IDs to this sign-in. */
     token: z.string().trim().min(1),

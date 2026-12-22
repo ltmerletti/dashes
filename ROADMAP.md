@@ -41,11 +41,10 @@ This is a candidate for a Job-scoped tool if ordinary access is insufficient. Ch
 
 ### An agent in charge of each repeating Job
 
-Today one main agent sets up every Job, reviews its reports and talks to the owner, and each run is a new worker. A repeating Job could instead have its own lead agent that remembers the Job, splits a run between workers, checks their work and improves its scripts. The main agent would only hear what might be worth a text.
+Built. Every repeating Job has a lead that keeps its notes, decides what is worth telling the main agent and has helpers for big runs. One-time tasks keep one worker. Next:
 
-- **For:** it knows the Job's history, one Job's details stay out of the chat, and slow runs can be split up.
-- **Against:** another agent reads every run, and its thread grows, so it needs summaries. A simple check gains nothing.
-- **Decide with:** tokens and minutes per run, repeated mistakes between runs, and reports the main agent misjudged. Try it on one complex Job against the current setup. A Job that stays simple should keep one worker.
+- **Servers that need a sign-in.** `mcp` only reaches public ones. The owner should be able to approve a sign-in without the key reaching the worker.
+- **Showing what was read.** A report says what was read in full, but that is the agent's word. Dashes could list the files and pages it saw opened.
 
 ### Future context and memory options
 
@@ -97,7 +96,7 @@ Treat Signal as a pilot until [Signal’s terms on automation](https://signal.or
 
 **Reusable Pi patterns.** A dedicated worker profile can load small TypeScript extensions, start local inference on demand, release it after idle, cap large outputs, save full results in Job-owned storage and omit unused tools. Keep overflow private to its Job. Keep delegation requests in the main profile. A Linux deployment must not depend on inference running on another machine.
 
-**OpenCode 2** is the comparison route for project MCP tools, custom endpoints and compaction. Test [T3-managed OpenCode](https://github.com/pingdotgg/t3code/blob/v0.1.16/docs/user/providers-opencode.md) with the [same endpoint](https://opencode.ai/docs/providers/) and a fresh project. Compare idle prompts, visible tools, context size, request counts, restart recovery and isolation. If Pi needs more glue to support the main agent, use OpenCode for that role and keep Pi workers optional.
+**OpenCode 2** now runs the agents as well as Pi. Still to compare: context size, request counts, restart recovery and compaction in long threads.
 
 **Antigravity** uses the configured [T3 Antigravity instance](https://github.com/pingdotgg/t3code/blob/v0.1.16/docs/user/providers-antigravity.md). Select an advertised Gemini model when requested and eligible. Preserve the instance's existing sign-in and quotas. Do not silently substitute a direct Gemini API key or a different model.
 

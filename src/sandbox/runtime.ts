@@ -1,9 +1,12 @@
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AgentRuntime, ToolHandler, ToolSpec, TurnInput, TurnResult } from '../contracts.js'
 import type { DockerWorkspace, WorkspaceRun } from '../workspace/docker-workspace.js'
 import { bindPiWorkspace } from '../workspace/pi-binding.js'
-import { publishBinding, resetBindings } from './bindings.js'
+import { helperPrompt, parseParts, parseReport, type Report } from '../protocol.js'
+import { isThread, publishBinding, resetBindings } from './bindings.js'
+import { sessionCost } from './cost.js'
 import { serveTools, type SocketHandler } from './tool-socket.js'
 
 export interface Slot {
@@ -21,11 +24,16 @@ export interface SandboxOptions {
   mainFolder: string
   /** Reusable T3 projects. Each holds at most one run, so this also caps concurrent workers. */
   slots: Slot[]
+  /** The same for helpers. Separate, so leads that wait for helpers can never use up the places they need. */
+  helperSlots: Slot[]
   mainTools: ToolSpec[]
   workerTools: ToolSpec[]
+  leadTools: ToolSpec[]
   workspace: Pick<DockerWorkspace, 'open'>
   /** For Jobs that have the browser tool. Shares its saved files with `workspace`. */
   browserWorkspace: Pick<DockerWorkspace, 'open'>
+  /** Bigger, for an agent whose helpers share it. */
+  leadWorkspace: Pick<DockerWorkspace, 'open'>
 }
 
 /** A worker run that is certainly over, because its sandbox is gone. Retrying it is safe. */
@@ -34,7 +42,7 @@ class WorkerError extends Error {
   readonly submission?: string
   readonly threadId?: string
   readonly runId?: string
-  constructor(cause: unknown, launched: boolean) {
+  constructor(cause: unknown, launched: boolean, readonly cost?: number) {
     super(cause instanceof Error ? cause.message : 'The worker run failed', { cause })
     const from = (cause ?? {}) as Partial<WorkerError>
     this.threadId = from.threadId
@@ -51,9 +59,15 @@ const notRunning: SocketHandler = async () => {
   throw new Error('Dashes is not expecting that right now. Reply in plain text instead.')
 }
 
+/** What one worker run has cost, its helpers included. */
+interface Bill {
+  dollars?: number
+}
+
 /** Gives every turn its Dashes tools, and every worker turn its own sandbox. */
 export class SandboxRuntime implements AgentRuntime {
   private readonly leases = new Map<string, Slot>()
+  private readonly waiting: Array<() => void> = []
   private onMainTool = notRunning
   private closeMain?: () => Promise<void>
 
@@ -89,7 +103,7 @@ export class SandboxRuntime implements AgentRuntime {
     const current = Promise.withResolvers<string | undefined>()
     if (input.threadId) current.resolve(input.threadId)
     const handler: SocketHandler = async (name, args, thread) => {
-      if (thread !== (await current.promise)) return notRunning(name, args, thread)
+      if (!isThread(thread, await current.promise)) return notRunning(name, args, thread)
       return onTool(name, args)
     }
     this.onMainTool = handler
@@ -102,14 +116,18 @@ export class SandboxRuntime implements AgentRuntime {
   }
 
   private async runWorker(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult> {
-    const { home, slots, workerTools } = this.options
-    const workspace = input.tools?.includes('browser') ? this.options.browserWorkspace : this.options.workspace
+    const { home, slots, helperSlots, workerTools, leadTools } = this.options
+    const leads = !!input.lead && helperSlots.length > 0
+    const { workspace: plain, browserWorkspace, leadWorkspace } = this.options
+    const workspace = input.tools?.includes('browser') ? browserWorkspace : leads ? leadWorkspace : plain
     const jobId = input.jobId
     if (!jobId) throw new Error('A worker needs a Job')
     const slot = slots.find((candidate) => ![...this.leases.values()].includes(candidate))
     if (!slot || this.leases.has(jobId)) throw new WorkerError(new Error('No free sandbox for this Job'), false)
     this.leases.set(jobId, slot)
     let launched = false
+    const bill: Bill = {}
+    const pay = this.meter(slot, bill)
 
     // Give T3 a plain abort, never the detach used at shutdown. Without its sandbox the agent can only
     // waste tokens, so it should stop.
@@ -150,10 +168,12 @@ export class SandboxRuntime implements AgentRuntime {
       const directory = await mkdtemp('/tmp/dashes-tools-')
       cleanup.push(() => rm(directory, { recursive: true, force: true }))
       const toolSocket = join(directory, 'tools.sock')
-      cleanup.push(await serveTools(toolSocket, onTool))
+      const handler: ToolHandler = async (name, args) =>
+        leads && name === 'delegate' ? this.delegate(input, args, watched, stopped.signal, bill) : onTool(name, args)
+      cleanup.push(await serveTools(toolSocket, handler))
       const binding = publishBinding(home, slot.folder, {
         role: 'worker',
-        tools: workerTools,
+        tools: leads ? leadTools : workerTools,
         toolSocket,
         workspaceSocket: pipe.socketPath,
       })
@@ -165,11 +185,13 @@ export class SandboxRuntime implements AgentRuntime {
       if (run.signal.aborted) stop()
       launched = true
       const result = await this.inner.run(input, stopped.signal)
-      if (binding.thread() !== result.threadId)
+      if (!isThread(binding.thread(), result.threadId))
         throw new Error('A different T3 thread attached to this sandbox')
+      await pay()
       return {
         ...result,
         activity,
+        cost: bill.dollars,
         settle: async (accepted) => {
           try {
             if (accepted) await run.checkpoint()
@@ -181,7 +203,96 @@ export class SandboxRuntime implements AgentRuntime {
     } catch (error) {
       // Report why the run failed, even if tidying up also fails.
       await release().catch(() => undefined)
-      throw new WorkerError(error, launched)
+      await pay()
+      throw new WorkerError(error, launched, bill.dollars)
+    }
+  }
+
+  /** Call the result once the run in this slot is over. A cost that cannot be read must not fail the run. */
+  private meter({ folder }: Slot, bill: Bill) {
+    const start = Date.now()
+    return async () => {
+      const cost = await sessionCost(this.options.home, folder, start).catch(() => undefined)
+      if (cost !== undefined) bill.dollars = (bill.dollars ?? 0) + cost
+    }
+  }
+
+  private async delegate(lead: TurnInput, args: unknown, run: WorkspaceRun, signal: AbortSignal, bill: Bill) {
+    const parts = parseParts(args)
+    const reports = await Promise.all(
+      parts.map(async (part, i) => {
+        try {
+          const { outcome, summary, evidence } = await this.runHelper(lead, { part, n: i + 1 }, run, signal, bill)
+          return { outcome, summary, evidence }
+        } catch (error) {
+          return { outcome: 'failed', summary: error instanceof Error ? error.message : 'The helper failed' }
+        }
+      }),
+    )
+    signal.throwIfAborted()
+    return JSON.stringify(reports.map((report, i) => ({ part: i + 1, ...report })))
+  }
+
+  /** A helper is a worker in its own T3 thread that uses the lead's sandbox. */
+  private async runHelper(
+    lead: TurnInput,
+    { part, n }: { part: string; n: number },
+    run: WorkspaceRun,
+    signal: AbortSignal,
+    bill: Bill,
+  ): Promise<Report> {
+    const { home, helperSlots, workerTools } = this.options
+    const free = () => helperSlots.find((candidate) => ![...this.leases.values()].includes(candidate))
+    while (!free()) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve))
+    }
+    const slot = free()!
+    const id = `${lead.jobId}-${randomUUID().slice(0, 8)}`
+    this.leases.set(id, slot)
+    const cleanup: Array<() => unknown> = [
+      () => {
+        this.leases.delete(id)
+        for (const wake of this.waiting.splice(0)) wake()
+      },
+    ]
+    cleanup.push(this.meter(slot, bill))
+    try {
+      signal.throwIfAborted()
+      // A cancelled command ends the whole sandbox, so a helper that stops early lets its last one finish.
+      const pipe = await bindPiWorkspace({ ...run, signal: run.signal, execute: (operation) => run.execute(operation) })
+      cleanup.push(() => pipe.close())
+      const directory = await mkdtemp('/tmp/dashes-tools-')
+      cleanup.push(() => rm(directory, { recursive: true, force: true }))
+      const toolSocket = join(directory, 'tools.sock')
+      let report: Report | undefined
+      cleanup.push(
+        await serveTools(toolSocket, async (name, args) => {
+          report = parseReport(name, args)
+          return 'Report saved. You are done.'
+        }),
+      )
+      const binding = publishBinding(home, slot.folder, {
+        role: 'worker',
+        tools: workerTools,
+        toolSocket,
+        workspaceSocket: pipe.socketPath,
+      })
+      cleanup.push(() => binding.remove())
+      // Read now and not when the work was handed out, so it has what earlier helpers added.
+      const file = await run.execute({ op: 'read', path: 'guide.md' })
+      const guide = file.exitCode === 0 ? file.stdout.slice(0, 8000) : undefined
+      const prompt = helperPrompt({ part, guide, tools: lead.tools ?? [], now: new Date().toString() })
+      const title = lead.title && `${lead.title}, helper ${n}`
+      const result = await this.inner.run(
+        { role: 'worker', requestId: randomUUID(), jobId: id, prompt, title },
+        signal,
+      )
+      if (!isThread(binding.thread(), result.threadId)) throw new Error('A different T3 thread attached to this sandbox')
+      if (report) return report
+      if (!result.text.trim()) throw new Error('The helper ended without a report')
+      return { outcome: 'result', summary: result.text.trim().slice(0, 4000) }
+    } finally {
+      for (const step of cleanup.reverse()) await Promise.resolve(step()).catch(() => undefined)
     }
   }
 }

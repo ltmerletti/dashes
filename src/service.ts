@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import type { Channel } from './contracts.js'
 import type { Settings } from './config.js'
 import { Coordinator, type CoordinatorOptions } from './coordinator.js'
-import { mainTools, workerTools } from './protocol.js'
+import { leadTools, mainTools, workerTools } from './protocol.js'
 import { SandboxRuntime } from './sandbox/runtime.js'
 import { Store } from './store.js'
 import { T3Detach, T3Runtime } from './t3/index.js'
@@ -27,6 +27,7 @@ export function t3Runtime(config: Settings, token: string, projectForJob?: (jobI
   const model = { instanceId: config.provider, model: config.model }
   return new T3Runtime({
     environment: 'sandboxed',
+    driver: config.agent,
     endpoint: config.t3.endpoint,
     expectedEnvironmentId: config.t3.environmentId,
     token,
@@ -77,19 +78,33 @@ export function createService(
     memoryMb: sandbox.browserMemoryMb,
     ...browserLimits,
   })
+  const leadWorkspace = new DockerWorkspace({
+    ...shared,
+    image: sandbox.image,
+    memoryMb: 2048,
+    cpus: 2,
+    pidsLimit: 1024,
+    workspaceSizeMb: 512,
+    tmpSizeMb: 512,
+    egress: { requestTimeoutMs: 300_000, maxTotalBytes: 1024 ** 3 },
+  })
   // Each needs the other: T3 asks which project a Job's run was given, and the sandbox starts T3 turns.
   const t3 = t3Runtime(config, token, (jobId) => runtime.projectForJob(jobId))
   const runtime = new SandboxRuntime(t3, {
     home,
     mainFolder: config.mainProject.folder,
     slots: config.workerProjects,
+    helperSlots: config.helperProjects,
     mainTools,
     workerTools,
+    leadTools,
     workspace,
     browserWorkspace,
+    leadWorkspace,
   })
   const app = new Coordinator(store, runtime, channel, {
     maxWorkers: config.workerProjects.length,
+    helpers: config.helperProjects.length > 0,
     timezone: config.timezone,
     quietHours: config.quietHours,
     turnTimeoutMs: sandbox.minutes * 60_000,
@@ -102,7 +117,7 @@ export function createService(
       const both = AbortSignal.any([signal, stopped.signal])
       await workspace.sweep()
       await runtime.start()
-      await t3.settleWorkers(config.workerProjects.map(({ projectId }) => projectId), signal)
+      await t3.settleWorkers([...config.workerProjects, ...config.helperProjects].map(({ projectId }) => projectId), signal)
       try {
         const clock = setInterval(() => {
           try {

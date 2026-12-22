@@ -3,8 +3,9 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import { promisify } from 'node:util'
 import { readPrivate, replacePrivate, settings, type Settings } from './config.js'
+import { HELPERS } from './protocol.js'
 import { installLauncher, sessionsFolder } from './sandbox/launcher.js'
-import { T3Setup, type PiProvider } from './t3/index.js'
+import { T3Setup, type AgentProvider } from './t3/index.js'
 
 const run = promisify(execFile)
 export const WORKER_IMAGE = 'dashes-worker:dev'
@@ -38,14 +39,16 @@ export async function findDocker(image = WORKER_IMAGE, browserImage = BROWSER_IM
 export interface SetupChoices {
   endpoint: string
   token: string
-  piBinary: string
+  agent: Settings['agent']
+  /** The real Pi or OpenCode. */
+  agentBinary: string
   timezone: string
   workers?: number
   /** Called once the launcher and the folder for Pi's sessions exist. Returns the T3 provider entry that uses them, and a model. */
   chooseProvider(
     launcher: string,
     sessions: string,
-    list: () => Promise<PiProvider[]>,
+    list: () => Promise<AgentProvider[]>,
   ): Promise<{ provider: string; model: string }>
 }
 
@@ -54,7 +57,7 @@ export async function configure(home: string, choices: SetupChoices, signal?: Ab
   const sandbox = await findDocker()
   const t3 = new T3Setup(choices.endpoint, choices.token)
   const { environmentId } = await t3.environment(signal)
-  const launcher = installLauncher(home, choices.piBinary)
+  const launcher = installLauncher(home, choices.agent, choices.agentBinary)
   const sessions = sessionsFolder(home)
   mkdirSync(sessions, { recursive: true, mode: 0o700 })
   const project = async (name: string, title: string) => {
@@ -68,16 +71,20 @@ export async function configure(home: string, choices: SetupChoices, signal?: Ab
   const workerProjects = []
   for (let n = 1; n <= (choices.workers ?? 2); n++)
     workerProjects.push(await project(`worker-${n}`, `Dashes worker ${n}`))
+  const helperProjects = []
+  for (let n = 1; n <= HELPERS; n++) helperProjects.push(await project(`helper-${n}`, `Dashes helper ${n}`))
   const before = existsSync(join(home, 'config.json'))
     ? settings.safeParse(JSON.parse(readPrivate(home, 'config.json'))).data
     : undefined
-  const chosen = await choices.chooseProvider(launcher, sessions, () => t3.piProviders(signal))
+  const chosen = await choices.chooseProvider(launcher, sessions, () => t3.providers(choices.agent, signal))
   const config = settings.parse({
     t3: { endpoint: choices.endpoint, environmentId },
     mainProject,
     workerProjects,
+    helperProjects,
     ...chosen,
-    piBinary: choices.piBinary,
+    agent: choices.agent,
+    agentBinary: choices.agentBinary,
     timezone: choices.timezone,
     ...(before && { quietHours: before.quietHours }),
     sandbox: { ...before?.sandbox, ...sandbox },
