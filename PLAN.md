@@ -2,7 +2,7 @@
 
 **One assistant you can text. Give it an objective, close the laptop, and keep talking while it works.**
 
-Target design. The [README](README.md#what-has-been-tested) says what works today, and [section 8](#8-what-the-build-settled) lists where the build differs from this plan. [FEATURES.md](FEATURES.md) is the v0.1 release checklist. See [release goals](ROADMAP.md#release-goals) for the proposed milestones and their completion criteria.
+Target design. [docs/testing.md](docs/testing.md) says what works today, and [section 8](#8-what-the-build-settled) lists where the build differs from this plan. [FEATURES.md](FEATURES.md) is the v0.1 release checklist. See [release goals](ROADMAP.md#release-goals) for the proposed milestones and their completion criteria.
 
 ## 1. Dashes orchestrates general-purpose Pi agents
 

@@ -1,6 +1,6 @@
 # Dashes acceptance checklist
 
-**Can the owner text an objective and leave Pi to figure out the work?** Use this checklist for the [engineering plan](PLAN.md) and [release goals](ROADMAP.md#release-goals). See [what has been tested](README.md#what-has-been-tested) for partial evidence. Leave a box open until the complete scenario passes.
+**Can the owner text an objective and leave Pi to figure out the work?** Use this checklist for the [engineering plan](PLAN.md) and [release goals](ROADMAP.md#release-goals). See [what has been tested](docs/testing.md) for partial evidence. Leave a box open until the complete scenario passes.
 
 ## Prototype
 
