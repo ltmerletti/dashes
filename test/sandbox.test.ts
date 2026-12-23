@@ -170,7 +170,6 @@ function harness(inner: AgentStarter['run']) {
       helperSlots: [{ projectId: 'ph', folder: slotH }],
       workspace: sandbox('plain'),
       browserWorkspace: sandbox('browser'),
-      leadWorkspace: sandbox('job'),
     },
   )
   return { runtime, runs }

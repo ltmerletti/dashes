@@ -44,7 +44,7 @@ export const settings = z.strictObject({
     dockerSocket: path,
     /** Stops a run that is stuck. Ordinary work should end long before this. */
     minutes: z.int().min(1).max(480).default(60),
-    memoryMb: z.int().min(128).max(8192).default(512),
+    memoryMb: z.int().min(128).max(8192).default(4096),
     browserMemoryMb: z.int().min(512).max(8192).default(2048),
   }),
 })

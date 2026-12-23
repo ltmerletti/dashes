@@ -65,7 +65,7 @@ The defaults are `/usr/local/bin/docker`, `/var/run/docker.sock`, and `python:3.
 | Shell | Executes POSIX shell commands from `/workspace` at UID and GID 1000 with a per-operation `DASHES_OP` marker. |
 | Files | Lists directories and reads or writes UTF-8 files under `/workspace`. Rejects absolute paths, parent traversal, and symlink traversal. |
 | Timeout / Output overflow | Kills the `docker exec` client and kills the command's processes inside the container (matching `DASHES_OP`, process group, session, and descendants). Returns a recoverable error result (`exitCode: 124` for timeout, `125` for combined output limit) so the run stays usable. If cleanup fails, the run is cancelled and destroyed. |
-| Checkpoint | Stages a tar archive inside the container, stops background processes, keeps symlinks without following them, skips special files with warnings (capped at 50 detailed lines plus a summary count), removes worker (and proxy/network), then atomically renames the archive into place. |
+| Checkpoint | Stops background processes, streams a tar archive of the files to disk, keeps symlinks without following them, skips special files with warnings (capped at 50 detailed lines plus a summary count), removes worker (and proxy/network), then atomically renames the archive into place. |
 | Cancel | Revokes the run, aborts active commands, force-removes the worker container, force-removes the proxy container, removes the internal network, and removes the lock file. The last promoted checkpoint remains intact. |
 
 ## Configurable limits and defaults
@@ -83,9 +83,11 @@ All options are validated with Zod in `DockerWorkspace`.
 | `workspaceSizeMb` | `128` | `4`–`2048` |
 | `tmpSizeMb` | `64` | `4`–`1024` |
 | `openFiles` | `512` | `64`–`65536` |
-| `checkpointMaxBytes` | `max(160, workspaceSizeMb)` MiB (capped at 512 MiB) | `1 MiB`–`512 MiB` |
+| `checkpointMaxBytes` | `max(160, 1.5 * workspaceSizeMb)` MiB | `1 MiB`–`4 GiB` |
 | `egress` | `false` (`--network=none`) | `boolean` or `EgressOptions` |
 | `timezone` | `'UTC'` | IANA name |
+
+Dashes itself gives each worker 4 GB of memory at most (`sandbox.memoryMb` in `config.json`), half of that for files, and 10 GB of network traffic per run. A worker with Chrome has 2 GB (`sandbox.browserMemoryMb`).
 
 `TOOL_BYTES` remains 64 KiB for combined command output and file read/write payloads. Workspace and scratch tmpfs mounts keep `nosuid,nodev`. Scratch is also `noexec`. The workspace allows execution so agents can run tools they install. Both scale `nr_inodes` with their configured sizes. The `fsize` ulimit matches `max(workspaceSizeMb, tmpSizeMb)` and `nofile` matches `openFiles`.
 
@@ -101,7 +103,7 @@ Pass `egress: true` or an `EgressOptions` object to allow public HTTP/HTTPS thro
 | `maxConnections` | `32` | `1`–`256` |
 | `connectTimeoutMs` | `10_000` | `500`–`30_000` |
 | `requestTimeoutMs` | `60_000` | `500`–`300_000` |
-| `maxTotalBytes` | `100 MiB` | `1 KiB`–`2 GiB` |
+| `maxTotalBytes` | `100 MiB` | `1 KiB`–`64 GiB` |
 | `proxyMemoryMb` | `128` | `32`–`512` |
 | `proxyPidsLimit` | `64` | `16`–`256` |
 | `outboundNetwork` | `'bridge'` | Docker network name |
@@ -122,7 +124,7 @@ Architecture and safeguards:
 - The proxy attaches to `outboundNetwork` (default `bridge`). Although the proxy blocks RFC 1918, link-local, and gateway IPs and drops non-internal client connections, a dedicated outbound network is not created per run to avoid exhausting Docker's default subnet pool.
 - A command that exceeds `pidsLimit` (e.g. a fork bomb) may prevent the `kill` recovery `docker exec` from spawning, forcing the run to fall back to cancelling and removing the container.
 - A process that escapes both its process group and removes `DASHES_OP` after its parent exits and reparents to PID 1 can evade the targeted `kill_op` scan.
-- Checkpoints buffer the tar stream in Node memory up to `checkpointMaxBytes`.
+- Files in `/workspace` live in the container's memory, so they count toward `memoryMb`.
 - An interrupted Docker `create` or a failed cleanup keeps the `.lock` file, which lists what may be left. The Job's next run, or the next start of Dashes, removes those and carries on.
 
 ## Direct Pi binding

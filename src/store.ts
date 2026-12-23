@@ -26,6 +26,8 @@ export interface Job {
   name: string | null
   /** A further request from the owner, until a run has dealt with it. */
   asked: string | null
+  /** 1 if `objective` is a text to send to the owner when it is due, which takes no worker. */
+  reminder: number
 }
 export interface Turn {
   id: number
@@ -107,6 +109,8 @@ const migrations = [
   `ALTER TABLE jobs ADD COLUMN name TEXT;
   ALTER TABLE jobs ADD COLUMN asked TEXT;
   ALTER TABLE turns ADD COLUMN cost REAL;`,
+
+  `ALTER TABLE jobs ADD COLUMN reminder INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */

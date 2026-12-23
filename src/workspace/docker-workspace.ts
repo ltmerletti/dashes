@@ -15,6 +15,7 @@ import {
 export const TOOL_BYTES = 65_536
 const PROXY_PORT = 3128
 const MANAGEMENT = { timeoutMs: 12_000, outputBytes: 64 * 1024 }
+const CHECKPOINT_TIMEOUT_MS = 300_000
 const WORKER_USER = '1000:1000'
 const jobSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/)
 const text = (bytes: number) => z.string().refine((value) => Buffer.byteLength(value) <= bytes)
@@ -118,7 +119,7 @@ const optionsSchema = z.strictObject({
     .number()
     .int()
     .min(1024 * 1024)
-    .max(512 * 1024 * 1024)
+    .max(4 * 1024 ** 3)
     .optional(),
   egress: z.union([z.boolean(), z.record(z.string(), z.unknown())]).optional(),
   timezone: z.string().regex(/^[A-Za-z0-9_+\/-]{1,64}$/).default('UTC'),
@@ -179,19 +180,19 @@ async function inspectNetwork(docker: DockerRequest, name: string, signal?: Abor
   return networkInspectSchema.parse(JSON.parse(raw))
 }
 
-async function loadCheckpoint(path: string, maxBytes: number): Promise<Buffer | undefined> {
+async function hasCheckpoint(path: string, maxBytes: number): Promise<boolean> {
   const info = await stat(path).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
   })
-  if (!info) return
+  if (!info) return false
   if (!info.isFile() || info.size > maxBytes) throw new Error('Invalid workspace checkpoint')
-  return readFile(path)
+  return true
 }
 
-function workerExec(name: string, command: readonly string[], input?: Buffer, opId?: string) {
+function workerExec(name: string, command: readonly string[], input = false, opId?: string) {
   return [
     'exec',
-    ...(input === undefined ? [] : ['--interactive']),
+    ...(input ? ['--interactive'] : []),
     '--user',
     WORKER_USER,
     '--workdir',
@@ -229,7 +230,8 @@ export class DockerWorkspace {
   ) {
     const parsed = optionsSchema.parse(options)
     const egress = resolveEgressOptions(options.egress)
-    const defaultCheckpointBytes = Math.min(512, Math.max(160, parsed.workspaceSizeMb)) * 1024 * 1024
+    // An archive of many small files is a little bigger than the files.
+    const defaultCheckpointBytes = Math.max(160, parsed.workspaceSizeMb * 1.5) * 1024 * 1024
     this.config = {
       stateDir: parsed.stateDir,
       image: parsed.image,
@@ -338,7 +340,7 @@ export class DockerWorkspace {
     let createAttempted = false
     let created = false
     try {
-      const archive = await loadCheckpoint(checkpoint, config.checkpointMaxBytes)
+      const saved = await hasCheckpoint(checkpoint, config.checkpointMaxBytes)
       signal?.throwIfAborted()
 
       let proxyEnv: string[] = []
@@ -536,12 +538,12 @@ export class DockerWorkspace {
           'Wait for egress proxy readiness',
         )
       }
-      if (archive !== undefined) {
+      if (saved) {
         checked(
-          await docker(workerExec(name, [...python, 'restore'], archive), {
-            timeoutMs: Math.max(config.commandTimeoutMs, 60_000),
+          await docker(workerExec(name, [...python, 'restore'], true), {
+            timeoutMs: CHECKPOINT_TIMEOUT_MS,
             outputBytes: MANAGEMENT.outputBytes,
-            input: archive,
+            inputFile: checkpoint,
             signal,
           }),
           'Restore workspace checkpoint',
@@ -638,7 +640,7 @@ class DockerRun implements WorkspaceRun {
         ? ['/bin/sh', '-c', 'umask 077\n' + operation.command]
         : [...python, operation.op, operation.path]
     const stdin = operation.op === 'write' ? Buffer.from(operation.content) : undefined
-    this.active = this.docker(workerExec(this.name, command, stdin, opId), {
+    this.active = this.docker(workerExec(this.name, command, stdin !== undefined, opId), {
       timeoutMs: this.config.commandTimeoutMs,
       outputBytes: TOOL_BYTES,
       signal: signal ? AbortSignal.any([this.signal, signal]) : this.signal,
@@ -724,24 +726,24 @@ class DockerRun implements WorkspaceRun {
     try {
       if (promote) {
         try {
-          const snapshot = checked(
-            await this.docker(workerExec(this.name, [...python, 'snapshot']), {
-              timeoutMs: Math.max(this.config.commandTimeoutMs, 60_000),
-              outputBytes: this.config.checkpointMaxBytes,
-              signal: this.signal,
-            }),
-            'Snapshot workspace',
-          )
-          const warning = snapshot.stderr.toString('utf8').trim()
-          if (warning) console.warn(warning)
-          this.signal.throwIfAborted()
           const file = await open(pending, 'wx', 0o600)
           staged = true
-          // The work is done, so running out of time while tidying up must not throw it away.
-          clearTimeout(this.timer)
-          this.parent?.removeEventListener('abort', this.onAbort)
           try {
-            await file.writeFile(snapshot.stdout)
+            const snapshot = checked(
+              await this.docker(workerExec(this.name, [...python, 'snapshot']), {
+                timeoutMs: CHECKPOINT_TIMEOUT_MS,
+                outputBytes: this.config.checkpointMaxBytes,
+                outputFile: file,
+                signal: this.signal,
+              }),
+              'Snapshot workspace',
+            )
+            const warning = snapshot.stderr.toString('utf8').trim()
+            if (warning) console.warn(warning)
+            this.signal.throwIfAborted()
+            // The work is done, so running out of time while tidying up must not throw it away.
+            clearTimeout(this.timer)
+            this.parent?.removeEventListener('abort', this.onAbort)
             await file.sync()
           } finally {
             await file.close()

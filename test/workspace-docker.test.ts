@@ -196,6 +196,28 @@ describe.runIf(enabled)('Docker worker isolation', () => {
     }
   }, 60_000)
 
+  test('saves and restores a large folder without holding it in memory', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'dashes-large-'))
+    const workspace = new DockerWorkspace({ stateDir, ...dockerOptions(), memoryMb: 4096, workspaceSizeMb: 2048 })
+    const sum = "find . -type f | sort | xargs cat | sha256sum"
+    let run = await workspace.open('large-job')
+    let most = 0
+    const before = process.memoryUsage().rss
+    const watch = setInterval(() => (most = Math.max(most, process.memoryUsage().rss - before)), 10)
+    try {
+      await shell(run, 'for n in 1 2 3; do head -c 300000000 /dev/urandom > big-$n; done; mkdir many; cd many; seq 1 20000 | split -l 1 -a 4')
+      const saved = await shell(run, sum)
+      await run.checkpoint()
+      run = await workspace.open('large-job')
+      expect(await shell(run, sum)).toBe(saved)
+      expect(most).toBeLessThan(200 * 1024 ** 2)
+    } finally {
+      clearInterval(watch)
+      await run.cancel()
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  }, 180_000)
+
   test('checkpoint keeps links without following them, skips special files, and survives unreadable and changing ones', async () => {
     const stateDir = await mkdtemp(join(tmpdir(), 'dashes-symlink-'))
     const workspace = new DockerWorkspace({ stateDir, ...dockerOptions() })
