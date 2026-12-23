@@ -6,13 +6,25 @@ import { TOOL_BYTES } from '../workspace/docker-workspace.js'
 const plugin = fileURLToPath(new URL('.', import.meta.url)).replace(/\/$/, '')
 
 /**
- * T3 starts this in place of OpenCode. One server then runs every thread, so what each may do is decided in
- * the plugin. The policy is what makes that safe: it stops OpenCode's own shell and file tools even if T3
- * gives a thread full access, and even if the plugin does not load.
+ * OpenCode keeps this next to its usual database, and T3 counts the usage in every one it finds there. It has
+ * to be a separate one. A server resumes unfinished sessions from its database when it starts, so the owner's
+ * own OpenCode would run those of Dashes itself, on this machine and without the plugin and policy below.
  */
-export function planOpenCode(home: string, argv: readonly string[], env: NodeJS.ProcessEnv): Launch {
+const DATABASE = 'opencode-dashes.db'
+
+/**
+ * T3 starts this in place of OpenCode. One server then runs every thread, so what each may do is decided in
+ * the plugin. The policy stops OpenCode's own shell and file tools even if T3 gives a thread full access, and
+ * even if the plugin does not load. Both hold only for the server started here.
+ */
+export function planOpenCode(home: string, argv: readonly string[], given: NodeJS.ProcessEnv): Launch {
+  const env: NodeJS.ProcessEnv = { ...given, OPENCODE_DB: given.OPENCODE_DB || DATABASE }
   if (argv.length === 1 && argv[0] === '--version') return { args: ['--version'], env }
   const [command, ...flags] = argv
+  // A sign-in is kept in the database too, so the owner signs in to this one once. It cannot be copied from
+  // theirs: OpenCode swaps the renewal key each time it uses it, so one of the two copies would stop working.
+  if (command === 'auth' && ['login', 'logout', 'list'].includes(flags[0]))
+    return { args: [...argv, '--standalone'], env }
   if (command !== 'serve' || !flags.every((flag) => /^--(port=\d+|hostname=127\.0\.0\.1)$/.test(flag)))
     throw new Error('Dashes only starts OpenCode for T3')
 

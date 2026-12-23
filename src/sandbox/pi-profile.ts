@@ -24,8 +24,12 @@ export default function dashesProfile(pi: PiHost) {
       parameters,
       // Pi turns a rejection into an error the model can read and correct.
       async execute(_id: string, args: unknown, signal?: AbortSignal) {
-        const text = await callTool(profile.toolSocket, thread, name, args, signal)
-        return { content: [{ type: 'text', text }], details: undefined }
+        const reply = await callTool(profile.toolSocket, thread, name, args, signal)
+        const content =
+          typeof reply === 'string'
+            ? { type: 'text', text: reply }
+            : { type: 'image', data: reply.data, mimeType: reply.type }
+        return { content: [content], details: undefined }
       },
     })
   }

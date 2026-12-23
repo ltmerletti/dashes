@@ -20,6 +20,8 @@ export const settings = z.strictObject({
   mainProject: project,
   /** One project per worker that may run at the same time. */
   workerProjects: z.array(project).min(1).max(8),
+  /** One more, kept free for what the owner asks for while the others are busy. */
+  spareProject: project.optional(),
   /** One per helper that may run at the same time, shared by every Job that has them. */
   helperProjects: z.array(project).max(8).default([]),
   /** What runs the agents. */

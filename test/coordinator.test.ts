@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentRuntime, ToolHandler, TurnInput, TurnResult } from '../src/contracts.js'
 import { Coordinator, type CoordinatorOptions } from '../src/coordinator.js'
 import { demo } from '../src/demo.js'
+import type { Picture } from '../src/picture.js'
 import { mainTools, workerTools } from '../src/protocol.js'
 import { Store } from '../src/store.js'
 
@@ -23,7 +24,8 @@ const quiet = { outcome: 'quiet', summary: 'No change', evidence: 'Same 3 rows' 
 type Context = Record<string, any>
 type Reply = string | Partial<TurnResult> | void
 type Turn = (turn: {
-  call: ToolHandler
+  /** The tools these tests call all answer in words. */
+  call: (name: string, args: unknown) => Promise<string>
   input: TurnInput
   signal: AbortSignal
   context: Context
@@ -40,7 +42,8 @@ function setup(agents: Agents = {}, options: CoordinatorOptions & { at?: string 
   const turns: Array<{ kind: string; input: TurnInput; context: Context }> = []
   const sent: string[] = []
   const runtime: AgentRuntime = {
-    async run(input, signal, call) {
+    async run(input, signal, onTool) {
+      const call = onTool as Parameters<Turn>[0]['call']
       const last = input.prompt.split('\n').at(-1)!
       const context = last.startsWith('{') ? JSON.parse(last) : {}
       const kind =
@@ -72,7 +75,9 @@ function setup(agents: Agents = {}, options: CoordinatorOptions & { at?: string 
     },
   }
   const channel = {
-    send: vi.fn(async (text: string) => ({ messageId: 'out-' + sent.push(text) })),
+    send: vi.fn(async (text: string, _signal?: AbortSignal, _picture?: Picture) => ({
+      messageId: 'out-' + sent.push(text),
+    })),
     receive: async () => {},
   }
   const app = new Coordinator(db, runtime, channel, {
@@ -107,7 +112,7 @@ const review: Turn = async ({ call, context }) => {
   await call('stay_quiet', {})
 }
 
-async function finish(call: ToolHandler, report: unknown): Promise<string> {
+async function finish(call: Parameters<Turn>[0]['call'], report: unknown): Promise<string> {
   await call('finish', report)
   return 'Done.'
 }
@@ -1660,5 +1665,139 @@ describe('what a night of real use turned up', () => {
     const prompts = (kind: string) => turns.filter((turn) => turn.kind === kind).map(({ input }) => input.prompt)
     expect(prompts('review')[0]).toContain('not what time it is')
     expect(prompts('summary')[0]).toContain('Quote the owner')
+  })
+})
+
+describe('what the owner asks for goes first', () => {
+  it('starts it before runs that were due earlier, and in the place kept for it', async () => {
+    const hold = gate()
+    const { say, app, turns, advance } = setup(
+      {
+        owner: async (message, { call }) => {
+          if (message === 'now') await call('start_task', { name: 'Now', task: 'Answer this' })
+          else for (const name of ['A', 'B', 'C']) await call('schedule_job', { name, task: `Check ${name}`, every: '1h' })
+        },
+        async worker({ call, context }) {
+          if (context.lastRun || context.task === 'Answer this') await hold.wait
+          return finish(call, quiet)
+        },
+      },
+      { maxWorkers: 1, spareWorkers: 1 },
+    )
+    say('watch three things')
+    await app.drain()
+    turns.length = 0
+    void advance(HOUR)
+    await vi.waitFor(() => expect(turns.map(({ input }) => input.jobId)).toEqual(['1']))
+    say('now')
+    await vi.waitFor(() => expect(turns.filter(({ kind }) => kind === 'worker').map(({ context }) => context.task)).toEqual(['Check A', 'Answer this']))
+    hold.release()
+    await app.drain()
+    expect(turns.filter(({ kind }) => kind === 'worker').map(({ context }) => context.task)).toEqual(['Check A', 'Answer this', 'Check B', 'Check C'])
+  })
+})
+
+describe("the owner's own words", () => {
+  it('reach the worker and the review of the Job they were about', async () => {
+    const { ask, turns, advance } = setup({
+      owner: async (message, { call }) => {
+        if (message.startsWith('watch')) await call('schedule_job', { name: 'Coins', task: 'Compare the last 30 minutes', every: '2h' })
+        if (message.startsWith('only')) await call('change_job', { job: 1, name: 'Big coins' })
+        if (message.startsWith('and')) await call('start_task', { name: 'Tea', task: 'Find tea' })
+      },
+    })
+    await ask('watch coins and every 2 hours tell me what moved')
+    await ask('only over $1B please')
+    await ask('and find me tea')
+    await advance(2 * HOUR)
+    const coins = ['watch coins and every 2 hours tell me what moved', 'only over $1B please']
+    const last = (kind: string, name: string) => turns.findLast((turn) => turn.kind === kind && turn.context.task === name)!.context
+    const said = (context: Context) => context.ownerSaid.map(({ text }: { text: string }) => text)
+    expect(said(last('worker', 'Compare the last 30 minutes'))).toEqual(coins)
+    expect(said(last('review', 'Compare the last 30 minutes'))).toEqual(coins)
+    expect(said(last('worker', 'Find tea'))).toEqual(['and find me tea'])
+  })
+})
+
+describe('pictures', () => {
+  const photo = { type: 'image/jpeg', data: Buffer.from('a photo').toString('base64') }
+  const report = { ...result, pictures: [{ path: 'front.jpg', caption: 'The front' }] }
+  const found = async (call: Parameters<Turn>[0]['call']) => {
+    await finish(call, report)
+    return { text: 'Done.', pictures: [{ ...photo, caption: 'The front' }] }
+  }
+
+  it('from a report follow the text about it, and only once the work is accepted', async () => {
+    let reviews = 0
+    const { ask, sent, channel, turns } = setup({
+      owner: start,
+      worker: ({ call }) => found(call),
+      review: async ({ call, context }) => {
+        expect(context.report.pictures).toEqual([{ picture: ++reviews, caption: 'The front' }])
+        if (reviews === 1) {
+          await call('send_back', { fix: 'Check the back too' })
+          return 'Still looking'
+        }
+        expect(await call('look_at', { picture: 2 })).toEqual(photo)
+        return 'Found it'
+      },
+    })
+    await ask('find a tower')
+    expect(sent).toEqual(['On it', 'Still looking', 'Found it', 'The front'])
+    expect(channel.send.mock.calls.map(([, , picture]) => picture)).toEqual([undefined, undefined, undefined, photo])
+    // A caption is not news to the main agent, which wrote the text before it.
+    await ask('thanks')
+    expect(turns.at(-1)!.context.sentWithoutYou).toBeUndefined()
+  })
+
+  it('stay back with a report that is not worth a text', async () => {
+    const { ask, sent } = setup({
+      owner: every('1h'),
+      worker: async ({ call }) => found(call),
+      review: async ({ call }) => void (await call('stay_quiet', {})),
+    })
+    await ask('watch towers')
+    expect(sent.at(-1)).not.toBe('The front')
+  })
+
+  it('the owner sends can be looked at and go to the Job they started', async () => {
+    const { app, turns, sent } = setup({
+      owner: async (_, { call, context }) => {
+        expect(await call('look_at', { picture: context.pictures[0] })).toEqual(photo)
+        await expect(call('look_at', { picture: 99 })).rejects.toThrow(/no picture 99/)
+        await call('start_task', { name: 'Like this', task: 'Find one like this' })
+        return 'On it'
+      },
+    })
+    app.accept({ updateId: 0, messageId: 'in', text: '', pictures: [photo] })
+    await app.drain()
+    expect(sent[0]).toBe('On it')
+    const worker = turns.find(({ kind }) => kind === 'worker')!
+    expect(worker.input.files).toEqual([{ path: 'from-owner/1.jpeg', data: photo.data }])
+    expect(worker.context.ownerPictures).toEqual(['/workspace/from-owner/1.jpeg'])
+  })
+
+  it('that Telegram turns down still leave their caption', async () => {
+    const { ask, sent, channel, advance } = setup({ owner: start, worker: ({ call }) => found(call) })
+    channel.send.mockImplementation(async (text, _signal, picture) => {
+      if (picture) throw Object.assign(new Error('bad photo'), { outcome: 'rejected' })
+      return { messageId: 'out-' + sent.push(text) }
+    })
+    await ask('find a tower')
+    await advance(10_000)
+    expect(sent.at(-1)).toBe('(A picture that could not be sent: The front)')
+  })
+
+  it('and words are all it can read, so it says so for anything else', async () => {
+    const { app, sent, count } = setup()
+    app.accept({ updateId: 0, messageId: 'in', text: '', unread: 'voice message' })
+    await app.drain()
+    app.accept({ updateId: 1, messageId: 'in2', text: '', unread: 'photo' })
+    await app.drain()
+    expect(sent).toEqual([
+      "I can only read text and photos, so I couldn't open the voice message.",
+      "I couldn't open a photo you sent. Try sending it again, or a smaller one.",
+    ])
+    expect(count('owner')).toBe(0)
   })
 })

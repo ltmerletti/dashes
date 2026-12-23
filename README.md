@@ -6,7 +6,7 @@ Dashes is a self-hosted assistant you text over Telegram or in a terminal. It gi
 
 Each task goes to a separate agent, so you can keep texting while it works. A task can run once or repeat on a schedule. Repeating jobs keep their files between runs and only text you when they have something to report.
 
-Dashes, T3 Code and the agents all run on a server that stays on, so jobs keep going when your laptop is closed. You text it from your phone and open T3 over [Tailscale](https://tailscale.com).
+Dashes, T3 Code and the agents all run on a server that stays on, so jobs keep going when your laptop is closed. You text it from your phone and open T3 over [Tailscale](https://tailscale.com). When a site wants a person, such as a check that you are not a robot, Dashes opens a page and texts you the link. You tap through it from your phone, and the job carries on.
 
 ## Setup
 
@@ -24,7 +24,9 @@ Setup asks for T3's address. Give it the Tailscale one, like `https://server.you
 
 Then it prints a sign-in link. Open it on your laptop, choose **Full access** and approve. The browser ends on a page that won't load, because it's trying to reach Dashes on your laptop. Copy that page's address and paste it into setup. The sign-in lasts 30 days.
 
-Last, add a Pi or OpenCode provider in T3's settings with the path that setup prints. OpenCode uses the sign-in you already have. For Pi, also add the environment variable that setup prints and turn on **Usage access**, and T3's Usage page then shows what Dashes costs.
+Setup also asks when news should wait until later, such as at night.
+
+Last, add a Pi or OpenCode provider in T3's settings with the path that setup prints. For OpenCode, sign in once more with the command setup gives you, because Dashes keeps its sessions apart from yours. For Pi, also add the environment variable that setup prints and turn on **Usage access**, and T3's Usage page then shows what Dashes costs.
 
 To chat in the terminal:
 
@@ -54,7 +56,9 @@ The commands are there for when you want an answer without waiting for the agent
 | `/retry`, `/skip` | Retry or drop something that got stuck |
 | `/help` | List the commands |
 
-Two tasks run at once and the rest wait in a queue. Repeating jobs can run every five minutes at most. Results that come in between midnight and 8 AM are sent at 8.
+Two tasks run at once and the rest wait in a queue. What you ask for goes before scheduled runs, and there is a third place for it when both are taken. Repeating jobs can run every five minutes at most. Results that come in during quiet hours, midnight to 8 AM unless you chose others, are sent when they end.
+
+You can send photos over Telegram, and jobs can send photos back, such as a picture of a listing. Dashes can't read voice messages, videos or other files yet, and says so if you send one.
 
 Quiet hours, the model and the time limit are set in `~/.local/state/dashes/config.json`.
 
@@ -64,7 +68,7 @@ Quiet hours, the model and the time limit are set in `~/.local/state/dashes/conf
 
 You text with the main agent. When you ask a question or give it a task, it starts a second agent, called a worker, to do it. The worker sends back a report when it's done, and the main agent reads it and texts you the answer. Ask something more about it and the question goes back to that worker's files and notes.
 
-The main agent gives each worker one goal and the tools for it. Every worker has a shell, Python and Node, and some also get Chrome, for sites like Facebook Marketplace that need it. If the report falls short of the goal, the main agent sends the work back with a note on what's missing.
+The main agent gives each worker one goal and the tools for it. Every worker has a shell, Python and Node, and some also get Chrome, for sites like Facebook Marketplace that need it. Every worker also sees what you wrote, word for word. If the report falls short of the goal, the main agent sends the work back with a note on what's missing.
 
 If you want something watched or done regularly, it becomes a repeating job. Dashes keeps the schedule itself and starts a new worker each time the job is due, with the files and notes from the last run. No agent runs in between. That worker is in charge of the job. It decides what's worth telling the main agent, and when there is a lot to go through it splits the work between helpers, three at a time, and later ones get what earlier ones learned. If the server was off, the job runs once when Dashes is back.
 

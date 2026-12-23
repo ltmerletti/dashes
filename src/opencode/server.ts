@@ -4,6 +4,7 @@ import type { ToolSpec } from '../contracts.js'
 import { leadTools, mainTools, workerTools } from '../protocol.js'
 import { claimBinding } from '../sandbox/bindings.js'
 import { costsFolder } from '../sandbox/cost.js'
+import type { Picture } from '../picture.js'
 import { callTool } from '../sandbox/tool-socket.js'
 import { callWorkspaceTool, workspaceSpecs, workspaceTools } from '../workspace/pi-extension.js'
 
@@ -38,13 +39,23 @@ interface Host {
           description: string
           input: ToolSpec['parameters']
           options: { codemode: false }
-          execute(args: unknown, context: { sessionID: string; signal: AbortSignal }): Promise<{ content: string }>
+          execute(args: unknown, context: { sessionID: string; signal: AbortSignal }): Promise<{ content: string | Shown[] }>
         }): void
       }) => void,
     ): Promise<unknown>
     hook(name: 'execute.before', callback: (event: { tool: string; sessionID: string }) => Promise<void>): Promise<unknown>
   }
 }
+
+interface Shown {
+  type: 'file'
+  mime: string
+  uri: string
+}
+const show = (reply: string | Picture) =>
+  typeof reply === 'string'
+    ? reply
+    : [{ type: 'file' as const, mime: reply.type, uri: `data:${reply.type};base64,${reply.data}` }]
 
 const SYSTEM =
   'You are an agent of Dashes, a personal assistant. Everything you can do is in your tools. The messages say what is wanted.'
@@ -87,9 +98,11 @@ export default {
           async execute(args, { sessionID, signal }) {
             const { thread, bound, names } = await profile(sessionID)
             if (!names.has(name)) throw new Error(`${name} is not available here.`)
-            if (bound.role === 'worker' && workspaceTools.includes(name))
-              return { content: JSON.stringify(await callWorkspaceTool(bound.workspaceSocket, name, args, signal)) }
-            return { content: await callTool(bound.toolSocket, thread, name, args, signal) }
+            if (bound.role === 'worker' && workspaceTools.includes(name)) {
+              const result = await callWorkspaceTool(bound.workspaceSocket, name, args, signal)
+              return { content: show('data' in result ? result : JSON.stringify(result)) }
+            }
+            return { content: show(await callTool(bound.toolSocket, thread, name, args, signal)) }
           },
         })
     })

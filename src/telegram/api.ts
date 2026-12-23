@@ -1,8 +1,10 @@
 import { z } from 'zod'
+import type { Picture } from '../picture.js'
 import { redactToken, TelegramApiError, TelegramError, TelegramSendError } from './errors.js'
 
 export const DEFAULT_TELEGRAM_API_BASE_URL = 'https://api.telegram.org'
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+export const TELEGRAM_MAX_CAPTION_LENGTH = 1024
 
 const TOKEN_PATTERN = /^[^\s/?#\\]+$/
 
@@ -29,12 +31,24 @@ export const telegramChatSchema = z.object({
   type: z.string(),
 })
 
+const fileSchema = z.object({ file_id: z.string(), file_size: z.number().optional() })
+
 export const telegramMessageSchema = z.object({
   message_id: z.number().int(),
   date: z.number().int().optional(),
   chat: telegramChatSchema,
   from: telegramUserSchema.optional(),
   text: z.string().optional(),
+  caption: z.string().optional(),
+  /** The same photo in several sizes. */
+  photo: z.array(fileSchema).optional(),
+  document: fileSchema.extend({ mime_type: z.string().optional() }).optional(),
+  voice: z.unknown().optional(),
+  audio: z.unknown().optional(),
+  video: z.unknown().optional(),
+  video_note: z.unknown().optional(),
+  /** Shared by photos that were sent together. Each arrives as a message of its own. */
+  media_group_id: z.string().optional(),
   reply_to_message: z
     .object({
       message_id: z.number().int(),
@@ -56,6 +70,8 @@ const getMeResultSchema = z.object({
 const sendMessageResultSchema = z.object({
   message_id: z.number().int(),
 })
+
+const getFileResultSchema = z.object({ file_path: z.string() })
 
 const getUpdatesResultSchema = z.array(telegramUpdateSchema)
 
@@ -150,6 +166,14 @@ function parseJsonBody(raw: string): { ok: true; value: unknown } | { ok: false 
   }
 }
 
+function photoForm(chatId: string, caption: string, { type, data }: Picture): FormData {
+  const form = new FormData()
+  form.set('chat_id', chatId)
+  form.set('caption', caption)
+  form.set('photo', new Blob([Buffer.from(data, 'base64')], { type }), `photo.${type.split('/')[1]}`)
+  return form
+}
+
 function sanitizeCause(cause: unknown, token: string): unknown {
   if (cause instanceof Error) {
     const clean = new Error(redactToken(cause.message, token))
@@ -185,13 +209,13 @@ export class BotApiClient {
 
   private async request(
     method: string,
-    body: Record<string, unknown>,
+    body: Record<string, unknown> | FormData,
     signal: AbortSignal,
   ): Promise<{ response: Response; raw: string }> {
+    const form = body instanceof FormData
     const response = await this.fetchImpl(this.methodUrl(method), {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      ...(form ? { body } : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
       redirect: 'error',
       signal,
     })
@@ -274,20 +298,38 @@ export class BotApiClient {
     )
   }
 
+  /** Downloads a file that the owner sent. */
+  async getFile(fileId: string, signal: AbortSignal): Promise<Uint8Array> {
+    const { file_path } = await this.callReadMethod('getFile', { file_id: fileId }, getFileResultSchema, signal)
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/file/bot${this.token}/${file_path}`, {
+        redirect: 'error',
+        signal,
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      return new Uint8Array(await response.arrayBuffer())
+    } catch (cause) {
+      const safeCause = sanitizeCause(cause, this.token)
+      throw new TelegramApiError('Telegram file download failed', {
+        ...(safeCause !== undefined ? { cause: safeCause } : {}),
+      })
+    }
+  }
+
   async sendMessage(
-    params: { chatId: string; text: string },
+    params: { chatId: string; text: string; picture?: Picture },
     signal: AbortSignal,
   ): Promise<{ messageId: string }> {
     assertValidId(params.chatId, 'chatId')
+    const { chatId, text, picture } = params
+    const method = picture ? 'sendPhoto' : 'sendMessage'
+    const limit = picture ? TELEGRAM_MAX_CAPTION_LENGTH : TELEGRAM_MAX_MESSAGE_LENGTH
 
-    if (params.text.trim().length === 0) {
+    if (text.trim().length === 0) {
       throw new TelegramSendError('rejected', 'Message text must not be empty')
     }
-    if (params.text.length > TELEGRAM_MAX_MESSAGE_LENGTH) {
-      throw new TelegramSendError(
-        'rejected',
-        `Message text exceeds Telegram limit of ${TELEGRAM_MAX_MESSAGE_LENGTH} characters`,
-      )
+    if (text.length > limit) {
+      throw new TelegramSendError('rejected', `Message text exceeds Telegram limit of ${limit} characters`)
     }
     if (signal.aborted) {
       throw new TelegramSendError('unsent', 'Send aborted before request started')
@@ -297,8 +339,8 @@ export class BotApiClient {
     let raw: string
     try {
       ;({ response, raw } = await this.request(
-        'sendMessage',
-        { chat_id: params.chatId, text: params.text },
+        method,
+        picture ? photoForm(chatId, text, picture) : { chat_id: chatId, text },
         signal,
       ))
     } catch (cause) {
@@ -306,7 +348,7 @@ export class BotApiClient {
       const outcome = neverConnected(cause) ? 'unsent' : 'uncertain'
       throw new TelegramSendError(
         outcome,
-        this.sanitize(`Telegram sendMessage failed, ${outcome}`),
+        this.sanitize(`Telegram ${method} failed, ${outcome}`),
         { ...(safeCause !== undefined ? { cause: safeCause } : {}) },
       )
     }
@@ -317,7 +359,7 @@ export class BotApiClient {
     if (!parsedJson.ok) {
       throw new TelegramSendError(
         isUncertainStatus || response.ok ? 'uncertain' : 'rejected',
-        `Telegram sendMessage returned invalid JSON (HTTP ${response.status})`,
+        `Telegram ${method} returned invalid JSON (HTTP ${response.status})`,
         { status: response.status },
       )
     }
@@ -326,7 +368,7 @@ export class BotApiClient {
     if (!envelope.success) {
       throw new TelegramSendError(
         isUncertainStatus || response.ok ? 'uncertain' : 'rejected',
-        `Telegram sendMessage returned malformed envelope (HTTP ${response.status})`,
+        `Telegram ${method} returned malformed envelope (HTTP ${response.status})`,
         { status: response.status },
       )
     }
@@ -343,7 +385,7 @@ export class BotApiClient {
             ? 'unsent'
             : 'rejected'
       const detail = description ?? `HTTP ${response.status}`
-      throw new TelegramSendError(outcome, `Telegram sendMessage ${outcome}: ${detail}`, {
+      throw new TelegramSendError(outcome, `Telegram ${method} ${outcome}: ${detail}`, {
         status: response.status,
         ...(errorCode !== undefined ? { errorCode } : {}),
         ...(description !== undefined ? { description } : {}),
@@ -353,7 +395,7 @@ export class BotApiClient {
 
     const parsedResult = sendMessageResultSchema.safeParse(envelope.data.result)
     if (!parsedResult.success) {
-      throw new TelegramSendError('uncertain', 'Telegram sendMessage succeeded without a valid message_id', {
+      throw new TelegramSendError('uncertain', `Telegram ${method} succeeded without a valid message_id`, {
         status: response.status,
       })
     }

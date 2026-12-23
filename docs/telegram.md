@@ -8,8 +8,8 @@ From `src/telegram/index.ts`:
 
 - `TelegramChannel` — implements `Channel` from `../contracts.js`.
   - `new TelegramChannel({ token, chatId, userId, ...optional })`
-  - `receive(offset, accept, signal)` — long-polls `getUpdates` (`allowed_updates: ['message']`), ignores unpaired or non-text updates, preserves `replyTo`, and calls `accept(inbound)` before advancing the offset.
-  - `send(text, signal)` — makes a single `sendMessage` request to the paired chat and returns `{ messageId }`. Never retries automatically.
+  - `receive(offset, accept, signal)` — long-polls `getUpdates` (`allowed_updates: ['message']`), ignores unpaired updates, downloads photos, preserves `replyTo`, and calls `accept(inbound)` before advancing the offset.
+  - `send(text, signal, picture?)` — makes a single `sendMessage` request to the paired chat, or `sendPhoto` with the text as its caption, and returns `{ messageId }`. Never retries automatically.
 - `pairTelegram(token, showLink, confirm, signal, options?)` — validates the bot token via `getMe`, shows a short-lived single-use `https://t.me/<bot>?start=<nonce>` deep link, polls for a matching private `/start <nonce>` message, requires local `confirm({ chatId, userId })`, and returns `{ chatId, userId, offset }`.
 - Error classes: `TelegramError`, `TelegramSendError` (`outcome: 'rejected' | 'unsent' | 'uncertain'`), `TelegramApiError`, `TelegramPairingError`.
 
@@ -29,7 +29,9 @@ From `src/telegram/index.ts`:
 - Run one poller per bot token.
 - Updates are sorted by `update_id` ascending before processing.
 - For a paired private text message, `accept(inbound)` is awaited before `nextOffset` advances to `update_id + 1`. If `accept` throws, the offset does not advance and the error propagates.
-- Unpaired senders, mismatched chats, group chats, bots, non-text messages, and malformed message payloads are ignored and skipped in memory so polling cannot stall on spam.
+- Photos, and image files sent as documents, are downloaded in the largest size up to 3 MiB, with three tries. Photos sent together arrive as one message.
+- A voice message, video or other file is passed on with its kind in `unread`, so the owner is told that it cannot be read.
+- Unpaired senders, mismatched chats, group chats, bots, service messages, and malformed message payloads are ignored and skipped in memory so polling cannot stall on spam.
 - Transient poll errors (network errors, 5xx, 429, 409) trigger capped exponential backoff honoring `retry_after`.
 - Fatal auth errors (HTTP 401/404) throw immediately so the caller can handle token revocation.
 - A poll that gets no answer is dropped 15 seconds after the long-poll time, so a connection that died while the computer slept recovers quickly.

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { EventEmitter, on } from 'node:events'
 import { join } from 'node:path'
@@ -29,6 +30,58 @@ test('the launcher only serves T3, blocks every OpenCode tool and loads only our
   for (const argv of [['run', 'hi'], ['serve', '--hostname=0.0.0.0'], ['serve', '--service'], []])
     expect(() => planOpenCode(home, argv, {})).toThrow(/only starts OpenCode for T3/)
 })
+
+test('OpenCode gets a database of its own, and the owner can sign in to it', () => {
+  const serve = ['serve', '--hostname=127.0.0.1', '--port=4096']
+  expect(planOpenCode(home, serve, {}).env.OPENCODE_DB).toBe('opencode-dashes.db')
+  expect(planOpenCode(home, serve, { OPENCODE_DB: '/t/test.db' }).env.OPENCODE_DB).toBe('/t/test.db')
+  const login = planOpenCode(home, ['auth', 'login'], {})
+  expect(login).toMatchObject({ args: ['auth', 'login', '--standalone'], env: { OPENCODE_DB: 'opencode-dashes.db' } })
+  // This one prints the keys.
+  expect(() => planOpenCode(home, ['auth', 'export'], {})).toThrow(/only starts OpenCode for T3/)
+})
+
+test.runIf(!!process.env.DASHES_OPENCODE_BINARY)(
+  "the owner's own OpenCode cannot see the sessions of Dashes",
+  async () => {
+    const binary = process.env.DASHES_OPENCODE_BINARY!
+    // Both use one data folder, as they do on a real machine.
+    const shared = { PATH: process.env.PATH, HOME: home, XDG_DATA_HOME: join(home, 'data'), OPENCODE_DISABLE_MODELS_FETCH: '1' }
+    const server = async (args: string[], env: NodeJS.ProcessEnv) => {
+      const child = spawn(binary, args, { env, cwd: home, stdio: ['ignore', 'pipe', 'pipe'] })
+      const said = await new Promise<string>((resolve, reject) => {
+        let output = ''
+        const read = (data: Buffer) => {
+          output += data
+          if (/listening on \S+[\s\S]*password \S+/.test(output)) resolve(output)
+        }
+        child.stdout.on('data', read)
+        child.stderr.on('data', read)
+        child.once('exit', () => reject(new Error(output)))
+      })
+      const url = /listening on (\S+)/.exec(said)![1]
+      const authorization = 'Basic ' + Buffer.from(`opencode:${/password (\S+)/.exec(said)![1]}`).toString('base64')
+      const call = async (path: string, init: RequestInit = {}) => {
+        const response = await fetch(url + path, { ...init, headers: { authorization, 'content-type': 'application/json' } })
+        expect(response.ok, `${path} ${response.status}`).toBe(true)
+        return response.json()
+      }
+      return { call, stop: () => child.kill() }
+    }
+    const args = ['serve', '--hostname=127.0.0.1', '--port=0']
+    const plan = planOpenCode(home, args, shared)
+    const dashes = await server(plan.args, plan.env)
+    try {
+      await dashes.call('/api/session', { method: 'POST', body: '{}' })
+      expect((await dashes.call('/api/session')).data).toHaveLength(1)
+      const owner = await server(args, shared)
+      expect((await owner.call('/api/session').finally(owner.stop)).data).toHaveLength(0)
+    } finally {
+      dashes.stop()
+    }
+  },
+  60_000,
+)
 
 /** Loads the plugin into a stand-in for OpenCode where the listed sessions belong to T3 threads. */
 async function load(sessions: Record<string, string>) {
@@ -76,7 +129,10 @@ async function load(sessions: Record<string, string>) {
 test('a session sees and runs only the tools of the run open in its folder', async () => {
   const toolSocket = join(home, 't.sock')
   const seen: string[] = []
-  const close = await serveTools(toolSocket, async (name, _args, thread) => (seen.push(thread), `did ${name}`))
+  const close = await serveTools(toolSocket, async (name, _args, thread) => {
+    seen.push(thread)
+    return name === 'finish' ? 'did finish' : { type: 'image/png', data: 'cGljdHVyZQ==' }
+  })
   const worker = { role: 'worker', tools: workerTools, toolSocket, workspaceSocket: '/tmp/w.sock' } as const
   const run = publishBinding(home, join(home, 'slot'), worker)
   const { tools, hooks, context, call } = await load({ mine: 'thread-1', other: 'thread-2' })
@@ -103,6 +159,9 @@ test('a session sees and runs only the tools of the run open in its folder', asy
   await expect(call('finish', 'mine')).rejects.toThrow(/no run open/)
   publishBinding(home, join(home, 'slot'), { role: 'main', tools: mainTools, toolSocket })
   expect(await context('mine')).not.toContain('workspace_shell')
+  // A picture reaches the model as a picture and not as text.
+  const shown = { type: 'file', mime: 'image/png', uri: 'data:image/png;base64,cGljdHVyZQ==' }
+  expect(await call('look_at', 'mine', { picture: 1 })).toEqual({ content: [shown] })
   await close()
 })
 

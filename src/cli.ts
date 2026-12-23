@@ -89,6 +89,23 @@ async function login(home: string, endpoint: string, signal: AbortSignal) {
 
 const NAMES = { pi: 'Pi', opencode: 'OpenCode' }
 
+/** News that comes up in these hours waits for the end of them. */
+async function askQuietHours(home: string) {
+  const file = join(home, 'config.json')
+  const before = existsSync(file) ? settings.safeParse(JSON.parse(readPrivate(home, 'config.json'))).data : undefined
+  const now = before ? before.quietHours : { start: '00:00', end: '08:00' }
+  for (;;) {
+    const answer = await ask('When should news wait until later, such as at night? "none" for never:', {
+      fallback: now ? `${now.start}-${now.end}` : 'none',
+    })
+    if (answer === 'none') return null
+    const [start, end] = answer.split('-').map((time) => time.trim())
+    const hours = settings.shape.quietHours.safeParse({ start, end })
+    if (hours.success) return hours.data
+    console.log('Write it like 23:00-07:30.')
+  }
+}
+
 async function setup(home: string, signal: AbortSignal) {
   console.log('In T3, open Settings → Sharing & access and copy the MCP URL.')
   console.log('If T3 is on a server, use its https:// address, so the sign-in page opens on your own computer.')
@@ -103,7 +120,12 @@ async function setup(home: string, signal: AbortSignal) {
       agent,
       agentBinary: await ask(`Full path to ${NAMES[agent]}:`, { fallback: findOnPath(agent) }),
       timezone: await ask('Your timezone:', { fallback: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+      quietHours: await askQuietHours(home),
       async chooseProvider(launcher, sessions, list) {
+        if (agent === 'opencode') {
+          console.log('\nDashes keeps its OpenCode sessions apart from yours, so sign in for it once.')
+          await ask(`In another terminal, run this, then press Enter here:\n\n  ${launcher} auth login\n`)
+        }
         console.log(`\nIn T3, open Settings → Providers and add another ${NAMES[agent]} entry called "Dashes".`)
         console.log(`Set its binary path to:\n\n  ${launcher}\n`)
         if (agent === 'pi') {
@@ -224,8 +246,8 @@ async function main([command, ...rest]: string[]) {
     if (command === 'login') return void (await login(home, config.t3.endpoint, shutdown.signal))
     const { token } = signIn.parse(JSON.parse(readPrivate(home, 't3.json')))
     console.log(await t3Runtime(config, token).probe(shutdown.signal))
-    if (!config.helperProjects.length)
-      console.log('Repeating jobs have no helpers yet. Rebuild the images and run setup again to add them.')
+    if (!config.helperProjects.length || !config.spareProject)
+      console.log('This was set up by an older Dashes. Rebuild the images and run setup again to get everything.')
   } finally {
     unlinkSync(lock)
   }

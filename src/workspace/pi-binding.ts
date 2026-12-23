@@ -10,7 +10,9 @@ import {
   type WorkspaceRun,
 } from './docker-workspace.js'
 
-const WIRE_BYTES = 512 * 1024
+const CALL_BYTES = 512 * 1024
+/** Room for a picture as base64. */
+const REPLY_BYTES = 5 * 1024 * 1024
 /** Exceeds the maximum 5-minute command timeout with headroom for transport and cleanup. */
 export const SOCKET_TIMEOUT_MS = 330_000
 const responseSchema = z.union([
@@ -27,13 +29,13 @@ export interface PiWorkspaceBinding {
   close(): Promise<void>
 }
 
-function receive(socket: Socket): Promise<string> {
+function receive(socket: Socket, limit: number): Promise<string> {
   return new Promise((resolve, reject) => {
     let bytes = 0
     const chunks: Buffer[] = []
     socket.on('data', (chunk: Buffer) => {
       bytes += chunk.length
-      if (bytes > WIRE_BYTES) {
+      if (bytes > limit) {
         socket.destroy(new Error('Workspace message exceeds its size limit'))
         return
       }
@@ -65,7 +67,7 @@ export async function bindPiWorkspace(
     })
     void (async () => {
       try {
-        const raw = await receive(socket)
+        const raw = await receive(socket, CALL_BYTES)
         const input = workspaceOperation.parse(JSON.parse(raw))
         const result = await run.execute(input, operation.signal)
         socket.end(JSON.stringify({ result }))
@@ -125,7 +127,7 @@ export async function callPiWorkspace(
   const abort = () => socket.destroy(new Error('Workspace tool cancelled'))
   signal?.addEventListener('abort', abort, { once: true })
   try {
-    const reply = receive(socket)
+    const reply = receive(socket, REPLY_BYTES)
     socket.end(JSON.stringify(validated))
     const response = responseSchema.parse(JSON.parse(await reply))
     if ('error' in response) throw new Error(response.error)

@@ -3,12 +3,12 @@
 ```sh
 npm run check && npm run build
 DASHES_DOCKER_SOCKET="$(docker context inspect --format '{{.Endpoints.docker.Host}}' | sed 's|^unix://||')" \
-DASHES_PI_BINARY="$(command -v pi)" DASHES_DOCKER_SMOKE=1 \
+DASHES_PI_BINARY="$(command -v pi)" DASHES_OPENCODE_BINARY="$(command -v opencode)" DASHES_DOCKER_SMOKE=1 \
 DASHES_WORKSPACE_IMAGE=dashes-worker:dev DASHES_BROWSER_IMAGE=dashes-browser:dev \
 DASHES_WORKSPACE_REQUIRE_CURL=1 npm test
 ```
 
-Plain `npm test` skips the parts that need Docker and Pi.
+Plain `npm test` skips the parts that need Docker, Pi and OpenCode.
 
 Seen live on 21 December 2026, on macOS with a throwaway T3 0.1.17, Pi 1.10.0, Docker 29.8.2 and DeepSeek V4.1 Flash:
 
@@ -32,4 +32,15 @@ Seen live on 22 December 2026, the same way but with OpenCode 2.6.7 and SubQ Sav
 - eBay refused its search page, so the worker used Bing's copy of the listings and said so. It took 13 minutes.
 - OpenCode's count of $0 reached the main agent. No model with a price has been tried on OpenCode.
 
-Not yet tried live: Telegram's real servers, `setup` with a person approving in the browser, signing in from another machine by pasting the address back, a week of unattended use, and T3 and Pi on Linux. The test suite passes on Linux, including the Docker tests but not the Pi ones. The [acceptance checklist](../FEATURES.md) stays unticked until each whole scenario passes.
+Seen live on 23 December 2026, with OpenCode and SubQ Savant 1.4 Free again:
+
+- Sent a photo of a Raspberry Pi and asked what one costs, the main agent recognised the model from the photo. The worker got the photo too, found the price at an official reseller, looked at the shop's picture to compare, and sent it back.
+- A watch for used road bikes read 163 Craigslist and 86 Facebook Marketplace listings without being refused. Craigslist blocked `curl` from the same container. The report had 16 matches, photos of the best three, and what a Facebook login would add and risk.
+- That first run took 56 minutes, because the worker kept improving its script while the owner waited. First runs are now told to report once they have a good answer. The next new watch, for an office chair, reported two finds with photos after 6 minutes.
+- The bike worker left one command behind. The second check ran it, opened the one new listing and was done in 2 minutes 21 seconds.
+- With both places taken by other work, a new question started at once in the extra one.
+- The owner's own OpenCode server started while the bike watch was running, and picked up none of its sessions.
+- On two pages that test for automated browsers, the old browser was called a bot and the new one was not. A Cloudflare check that the old `browse` gave up on after 2 seconds let the new one in after 8, because it now waits. Another Cloudflare page was still checking after 25 seconds, and nobody looked at what it was asking for. Amazon showed a notice about unauthorized AI agents in place of the search results, with a Continue button. Dashes stops at that notice now.
+- In a container, against a fake check page: the first `browse` started a page for the owner and printed its link, a tap sent over HTTP on that page reached the real browser, Done wrote the clearance, the next `browse` opened the page first and read it. The clearance cookie came through too. This is `a check asks the owner, and their tap clears it for the next run` in `test/workspace-docker.test.ts`.
+
+Not yet tried live: a real Cloudflare page cleared through the page by hand, eBay with the new browser or its page, pictures with Pi, Telegram's real servers, `setup` with a person approving in the browser, signing in from another machine by pasting the address back, a week of unattended use, and T3 and Pi on Linux. The test suite passes on Linux, including the Docker tests but not the Pi ones. The [acceptance checklist](../FEATURES.md) stays unticked until each whole scenario passes.

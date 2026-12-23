@@ -57,6 +57,7 @@ test('a worker gets only its own tools and never sees the T3 credential', () => 
     'workspace_shell',
     'workspace_read',
     'workspace_write',
+    'workspace_look',
     'workspace_list',
     'mcp__none',
   ])
@@ -130,28 +131,38 @@ test('tool calls return receipts and readable refusals', async () => {
   await expect(callTool(path, 'thread-1', 'start_task', {})).rejects.toThrow()
 })
 
-function harness(inner: AgentStarter['run']) {
+function harness(inner: AgentStarter['run'], files: Record<string, string> = {}) {
   const runs: Array<{
     job: string
     image: string
     checkpoint: ReturnType<typeof vi.fn>
     cancel: ReturnType<typeof vi.fn>
   }> = []
+  /** What the sandbox was asked to do, in order. */
+  const log: string[] = []
   const sandbox = (image: string): SandboxOptions['workspace'] => ({
     async open(job) {
       const aborter = new AbortController()
-      const checkpoint = vi.fn(async () => aborter.abort())
+      const checkpoint = vi.fn(async () => {
+        log.push('checkpoint')
+        aborter.abort()
+      })
       const cancel = vi.fn(async () => aborter.abort())
       runs.push({ job, image, checkpoint, cancel })
       return {
         signal: aborter.signal,
+        page: image === 'browser' ? 'http://owner.test/abc' : undefined,
         checkpoint,
         cancel,
-        execute: async (op) => ({
-          exitCode: op.op === 'shell' && op.command === 'false' ? 1 : 0,
-          stdout: job,
-          stderr: '',
-        }),
+        execute: async (op) => {
+          log.push(op.op === 'shell' ? `shell ${op.command}` : op.op)
+          if (op.op === 'put') files[op.path] = op.content
+          if (op.op === 'look') {
+            const data = files[op.path.replace('/workspace/', '')]
+            return data ? { exitCode: 0, stdout: data, stderr: '' } : { exitCode: 1, stdout: '', stderr: 'no such file' }
+          }
+          return { exitCode: op.op === 'shell' && op.command === 'false' ? 1 : 0, stdout: job, stderr: '' }
+        },
       } satisfies WorkspaceRun
     },
   })
@@ -172,7 +183,7 @@ function harness(inner: AgentStarter['run']) {
       browserWorkspace: sandbox('browser'),
     },
   )
-  return { runtime, runs }
+  return { runtime, runs, log }
 }
 const turn = (jobId: string): TurnInput => ({ role: 'worker', requestId: jobId, prompt: 'go', jobId })
 const never = new AbortController().signal
@@ -233,13 +244,38 @@ test('running out of time keeps the files, and any other ending discards them', 
   expect(runs[1].checkpoint).not.toHaveBeenCalled()
 })
 
+test('photos from the owner go in before the start, and pictures in a report come out with it', async () => {
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1]).toString('base64')
+  const files: Record<string, string> = { 'notes.txt': Buffer.from('words').toString('base64') }
+  const { runtime, runs } = harness(async () => {
+    const at = attach(slotA, 't1')
+    const finish = (path: string) =>
+      callTool(at.tools, 't1', 'finish', { outcome: 'result', summary: 'Found it', pictures: [{ path, caption: 'Front' }] })
+    // A wrong name is refused while the agent can still correct it.
+    await expect(finish('gone.jpg')).rejects.toThrow(/Could not read the picture gone.jpg: no such file/)
+    await expect(finish('notes.txt')).rejects.toThrow(/not a JPEG/)
+    expect(accepted).toEqual([])
+    await finish('/workspace/from-owner/1.jpeg')
+    return { threadId: 't1', runId: 'r', text: '' }
+  }, files)
+  const accepted: unknown[] = []
+  const input = { ...turn('1'), files: [{ path: 'from-owner/1.jpeg', data: jpeg }] }
+  const result = await runtime.run(input, never, async (_name, args) => (accepted.push(args), 'ok'))
+  expect(result.pictures).toEqual([{ type: 'image/jpeg', data: jpeg, caption: 'Front' }])
+  expect(accepted).toHaveLength(1)
+  // Looking at a picture is not a command, so it cannot prove that a quiet run checked anything.
+  expect(result.activity).toEqual({ commands: 0, failedCommands: 0 })
+  await result.settle!(true)
+  expect(runs[0].checkpoint).toHaveBeenCalledOnce()
+})
+
 test('a lead shares its sandbox with helpers, which queue for places and report back to it', async () => {
   let helping = 0
   let most = 0
   const { runtime, runs } = harness(async (input) => {
     if (input.jobId === '1') {
       const at = attach(slotA, 'lead')
-      const text = await callTool(at.tools, 'lead', 'delegate', { parts: ['read a', 'read b', 'break'] })
+      const text = String(await callTool(at.tools, 'lead', 'delegate', { parts: ['read a', 'read b', 'break'] }))
       return { threadId: 'lead', runId: 'r', text }
     }
     most = Math.max(most, ++helping)
@@ -304,6 +340,22 @@ test('only a Job with the browser tool gets the browser sandbox', async () => {
   ])
 })
 
+test('a page left open is closed before the files are saved, and a run without one never asks', async () => {
+  const { runtime, log } = harness(async (input) => {
+    // Both runs take the first free place, one after the other.
+    attach(slotA, `t-${input.jobId}`)
+    return { threadId: `t-${input.jobId}`, runId: 'r', text: '' }
+  })
+  const close = 'shell node /opt/browser/handoff.js --close'
+  await (await runtime.run({ ...turn('1'), tools: ['browser'] }, never, async () => '')).settle!(true)
+  expect(log.indexOf(close)).toBeGreaterThan(-1)
+  expect(log.indexOf(close)).toBe(log.indexOf('checkpoint') - 1)
+  log.length = 0
+  await (await runtime.run({ ...turn('2'), tools: [] }, never, async () => '')).settle!(true)
+  expect(log).not.toContain(close)
+  expect(log).toContain('checkpoint')
+})
+
 test('a run that fails or was entered by another thread leaves nothing open', async () => {
   let threadId = 'stranger'
   const { runtime, runs } = harness(async () => {
@@ -362,7 +414,7 @@ test('main tools only answer the thread that has the turn, while it has it', asy
     const stranger = call('old')
     onThread!('m')
     await expect(stranger).rejects.toThrow(/not expecting/)
-    return { threadId: 'm', runId: 'r', text: await early }
+    return { threadId: 'm', runId: 'r', text: String(await early) }
   })
   await runtime.start()
   await expect(call('m')).rejects.toThrow(/not expecting/)
@@ -416,7 +468,7 @@ test.runIf(!!process.env.DASHES_PI_BINARY)(
       child.once('close', () => reject(new Error('Pi stopped: ' + stderr)))
     }).finally(() => child.kill('SIGKILL'))
     const seen = JSON.parse(evidence)
-    const expected = ['finish', 'workspace_list', 'workspace_read', 'workspace_shell', 'workspace_write']
+    const expected = ['finish', 'workspace_list', 'workspace_look', 'workspace_read', 'workspace_shell', 'workspace_write']
     expect(seen.active.sort()).toEqual(expected)
     expect(seen.registered.filter((name: string) => name.startsWith('mcp__'))).toEqual([])
     expect(seen.secret).toBeNull()
