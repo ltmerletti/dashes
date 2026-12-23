@@ -3,6 +3,6 @@
   "private": true,
   "main": "browse.js",
   "dependencies": {
-    "playwright-core": "1.66.1"
+    "patchright-core": "1.66.1"
   }
 }

@@ -17,7 +17,8 @@ RUN chmod 644 /etc/apt/keyrings/google.asc \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
       bash ca-certificates curl diffutils findutils gawk git grep gzip jq less patch procps sed tar unzip \
-      fonts-liberation fonts-noto-color-emoji libgl1-mesa-dri google-chrome-stable xvfb \
+      fonts-dejavu fonts-liberation fonts-noto-color-emoji fonts-noto-core libgl1-mesa-dri \
+      google-chrome-stable tzdata-legacy xvfb \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 worker \
     && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /workspace --shell /bin/sh worker \
@@ -28,10 +29,11 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 COPY --from=node /opt/browser/node_modules /opt/browser/node_modules
 COPY --from=node /opt/mcp/node_modules /opt/mcp/node_modules
-COPY browser/browse.js browser/package.json /opt/browser/
+COPY browser/browse.js browser/open.js browser/handoff.js browser/package.json /opt/browser/
 COPY mcp/mcp.js /opt/mcp/
 RUN chmod 755 /opt/mcp/mcp.js \
     && ln -s /opt/browser/browse.js /usr/local/bin/browse \
+    && ln -s /opt/browser/handoff.js /usr/local/bin/handoff \
     && ln -s /opt/mcp/mcp.js /usr/local/bin/mcp \
     && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
