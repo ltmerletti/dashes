@@ -39,6 +39,8 @@ export interface CoordinatorOptions {
   now?: () => number
   /** Worker runs at the same time. */
   maxWorkers?: number
+  /** More runs at the same time than that, only for what the owner asked for. */
+  spareWorkers?: number
   /** Jobs that are active or paused at the same time. */
   maxJobs?: number
   /** IANA name. Defaults to the timezone of this machine. */
@@ -180,6 +182,7 @@ export class Coordinator {
 
   private readonly now: () => number
   private readonly maxWorkers: number
+  private readonly spareWorkers: number
   private readonly maxJobs: number
   private readonly timezone: string
   private readonly quietHours: QuietHours | null
@@ -198,6 +201,7 @@ export class Coordinator {
   ) {
     this.now = options.now ?? Date.now
     this.maxWorkers = options.maxWorkers ?? 2
+    this.spareWorkers = options.spareWorkers ?? 0
     this.maxJobs = options.maxJobs ?? 50
     this.timezone = options.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
     this.quietHours = options.quietHours === undefined ? { start: '00:00', end: '08:00' } : options.quietHours
@@ -240,19 +244,30 @@ export class Coordinator {
       const db = this.store
       if (event.updateId < this.offset()) return
       db.setOffset(this.offsetKey, event.updateId + 1, this.now())
+      if (event.unread === 'photo') this.tell("I couldn't open a photo you sent. Try sending it again, or a smaller one.")
+      else if (event.unread) this.tell(`I can only read text and photos, so I couldn't open the ${event.unread}.`)
+      if (event.pictures?.length) {
+        db.addPictures(db.queue('owner', event.text, { replyTo: event.replyTo }), event.pictures, this.now())
+        return this.warnIfStuck()
+      }
+      if (!event.text) return
       const command = commands.exec(event.text.trim()) ?? plainCommands.exec(event.text.trim())
       if (command) return this.command(() => this.control(command[1].toLowerCase(), Number(command[2] ?? 0)))
       if (event.text.trim().toLowerCase() === 'stop')
         return this.command(() => this.control('stop', this.stopTarget(event)))
       if (this.answer(event)) return
       db.queue('owner', event.text, { replyTo: event.replyTo })
-      if (this.chatStuck())
-        this.tell(
-          "Got it, but I'm still stuck on something earlier. Want me to try that again? If you say no, I'll drop it and carry on.",
-          { asks: 'chat' },
-        )
+      this.warnIfStuck()
     })
     this.tick()
+  }
+
+  private warnIfStuck() {
+    if (this.chatStuck())
+      this.tell(
+        "Got it, but I'm still stuck on something earlier. Want me to try that again? If you say no, I'll drop it and carry on.",
+        { asks: 'chat' },
+      )
   }
 
   private chatStuck() {
@@ -488,7 +503,8 @@ export class Coordinator {
       if (repeat) return repeat.receipt
       if (past.length >= MAX_ACTIONS)
         throw new Refusal('That is enough changes for one message. Reply to the owner now.')
-      const { receipt, note } = this.perform(call)
+      const { receipt, note, job } = this.perform(call)
+      if (job !== undefined) this.store.exec('INSERT OR IGNORE INTO asks(job,turn) VALUES (?,?)', job, turn.id)
       this.store.exec(
         'INSERT INTO actions(turn,call,receipt,note) VALUES (?,?,?,?)',
         turn.id,
@@ -514,7 +530,8 @@ export class Coordinator {
     )
   }
 
-  private perform(call: MainCall): { receipt: string; note: string } {
+  /** `job` is the one that the owner's message set up or changed. */
+  private perform(call: MainCall): { receipt: string; note: string; job?: number } {
     const db = this.store
     switch (call.name) {
       case 'control_job': {
@@ -588,7 +605,7 @@ export class Coordinator {
         this.apply(job, change, at)
         if (job.state !== 'paused') return this.started(id, db.job(id)!.due)
         const note = `Updated #${id}. It's still paused.`
-        return { receipt: note, note }
+        return { receipt: note, note, job: id }
       }
       case 'follow_up': {
         const { job: id, request, tools, at: local } = call.args
@@ -641,9 +658,10 @@ export class Coordinator {
   private started(id: number, at?: number) {
     if (at !== undefined && at > this.now()) {
       const when = friendlyTime(at, this.now(), this.timezone)
-      return { receipt: `Job ${id} will run ${when}. Tell the owner.`, note: `#${id} is set for ${when}.` }
+      return { job: id, receipt: `Job ${id} will run ${when}. Tell the owner.`, note: `#${id} is set for ${when}.` }
     }
     return {
+      job: id,
       receipt: `Job ${id} has gone to a worker. Its report comes later, so just tell the owner it's under way.`,
       note: `On it (#${id}). I'll text you when it's done.`,
     }
@@ -653,7 +671,7 @@ export class Coordinator {
     const job = this.find(id)
     const on = `#${id} is on, ${describeSchedule(job.schedule!)}.`
     const note = job.state === 'paused' ? `Updated #${id}. It's still paused.` : `${on} ${this.nextUp(job)}`
-    return { receipt: `${note} Tell the owner what you will do and how often.`, note }
+    return { job: id, receipt: `${note} Tell the owner what you will do and how often.`, note }
   }
 
   private cadence({ every, times, days }: Cadence): Schedule | undefined {
@@ -767,18 +785,46 @@ export class Coordinator {
   /** The latest report, then the latest ones that had something to say. */
   private reports(job: number, limit: number) {
     return this.store
-      .rows<{ output: string; finished: number }>(
-        `SELECT output,finished FROM turns WHERE job=?1 AND kind='worker' AND status='done'
+      .rows<{ id: number; output: string; finished: number }>(
+        `SELECT id,output,finished FROM turns WHERE job=?1 AND kind='worker' AND status='done'
         AND (json_extract(output,'$.outcome')!='quiet'
           OR id=(SELECT max(id) FROM turns WHERE job=?1 AND kind='worker' AND status='done'))
         ORDER BY id DESC LIMIT ?2`,
         job,
         limit,
       )
-      .map(({ output, finished }) => ({
-        at: localTime(finished, this.timezone),
-        ...(JSON.parse(output) as Report),
-      }))
+      .map(({ id, output, finished }) => ({ at: localTime(finished, this.timezone), ...this.report(id, output) }))
+  }
+
+  /** A report as the main agent sees it, with numbers it can look pictures up by. */
+  private report(turn: number, output: string) {
+    const pictures = this.store.rows<{ picture: number; caption: string }>(
+      'SELECT id AS picture,caption FROM pictures WHERE turn=? ORDER BY id',
+      turn,
+    )
+    return { ...(JSON.parse(output) as Report), pictures: pictures.length ? pictures : undefined }
+  }
+
+  /** What the owner wrote each time they set a Job up or changed it. The first message always stays. */
+  private ownerSaid(job: number) {
+    const said = this.store.rows<{ body: string; started: number }>(
+      "SELECT body,started FROM asks JOIN turns ON turns.id=asks.turn WHERE asks.job=? AND body!='' ORDER BY turns.id",
+      job,
+    )
+    return said
+      .filter((_, i) => i === 0 || i >= said.length - 7)
+      .map(({ body, started }) => ({ at: localTime(started, this.timezone), text: clip(body, 1500) }))
+  }
+
+  /** Photos from those messages, as files for the worker. */
+  private ownerPictures(job: number) {
+    return this.store
+      .rows<{ id: number; type: string }>(
+        `SELECT pictures.id,type FROM asks JOIN pictures ON pictures.turn=asks.turn
+        WHERE asks.job=? AND length(data)>0 ORDER BY pictures.id DESC LIMIT 8`,
+        job,
+      )
+      .map(({ id, type }) => ({ id, path: `from-owner/${id}.${type.split('/')[1]}` }))
   }
 
   private message(id: string) {
@@ -844,11 +890,12 @@ export class Coordinator {
         )
         if (turn && turn.not_before <= now) launches.push([turn, this.claim(turn)])
       }
-      const workers = db.rows<Turn>(
-        "SELECT * FROM turns WHERE kind='worker' AND status='queued' ORDER BY id LIMIT ?",
-        Math.max(0, this.maxWorkers - this.running.size),
-      )
-      for (const worker of workers) launches.push([worker, this.claim(worker)])
+      let busy = this.running.size
+      for (const worker of this.nextWorkers()) {
+        if (busy >= this.maxWorkers + (worker.wanted ? this.spareWorkers : 0)) break
+        launches.push([worker, this.claim(worker)])
+        busy++
+      }
       let delivery: Delivery | undefined
       if (now >= this.sendAt && !db.one("SELECT id FROM outbox WHERE status='sending'")) {
         delivery = db.one<Delivery>(
@@ -861,6 +908,14 @@ export class Coordinator {
     })
     for (const [turn, input] of launches) this.track(this.execute(turn, input))
     if (delivery) this.track(this.send(delivery))
+  }
+
+  /** Runs that wait for a place, what the owner is waiting for first. */
+  private nextWorkers() {
+    return this.store
+      .rows<Turn>("SELECT * FROM turns WHERE kind='worker' AND status='queued' ORDER BY id")
+      .map((turn) => ({ ...turn, wanted: this.ownerWaits(turn.job!, turn.body) || !this.lastSuccess(turn.job!) }))
+      .sort((a, b) => Number(b.wanted) - Number(a.wanted) || a.id - b.id)
   }
 
   private claim(turn: Turn): TurnInput {
@@ -909,6 +964,8 @@ export class Coordinator {
         fix: job.fix ?? undefined,
         repeats: job.schedule ? describeSchedule(job.schedule) : undefined,
         lastRun: worked ? localTime(worked, timezone) : undefined,
+        ownerSaid: this.ownerSaid(job.id),
+        ownerPictures: this.ownerPictures(job.id).map(({ path }) => `/workspace/${path}`),
         asked: turn.body || undefined,
         totals: this.totals(job.id),
         lead: this.leads(job)
@@ -916,7 +973,7 @@ export class Coordinator {
               reports: this.reports(job.id, 3).map(({ at, outcome, summary }) => ({ at, outcome, summary })),
               told: db
                 .rows<{ body: string }>(
-                  'SELECT body FROM outbox WHERE job=? AND report IS NOT NULL ORDER BY id DESC LIMIT 3',
+                  'SELECT body FROM outbox WHERE job=? AND report IS NOT NULL AND picture IS NULL ORDER BY id DESC LIMIT 3',
                   job.id,
                 )
                 .map(({ body }) => body),
@@ -933,7 +990,7 @@ export class Coordinator {
     if (turn.kind === 'review') {
       const job = db.job(turn.job!)!
       const lastTold = db.one<{ body: string }>(
-        "SELECT body FROM outbox WHERE job=? AND report IS NOT NULL AND status IN ('sent','sending','queued') ORDER BY id DESC LIMIT 1",
+        "SELECT body FROM outbox WHERE job=? AND report IS NOT NULL AND picture IS NULL AND status IN ('sent','sending','queued') ORDER BY id DESC LIMIT 1",
         job.id,
       )?.body
       const { output } = db.one<{ output: string }>('SELECT output FROM turns WHERE id=?', turn.report)!
@@ -942,16 +999,18 @@ export class Coordinator {
         earlierSummary,
         job: job.id,
         task: clip(job.objective, 6000),
-        waiting: this.ownerWaits(turn),
+        ownerSaid: this.ownerSaid(job.id),
+        waiting: this.awaited(turn),
         ending: this.ending(turn) || undefined,
         asked: this.asked(turn),
         totals: this.totals(job.id),
         tools: job.tools,
         lastTold: lastTold && clip(lastTold, 1000),
-        report: JSON.parse(output),
+        report: this.report(turn.report!, output),
       })
     }
     const replied = turn.reply_to ? this.message(turn.reply_to) : undefined
+    const pictures = db.rows<{ id: number }>('SELECT id FROM pictures WHERE turn=? ORDER BY id', turn.id)
     const shown: Record<string, string> = continues ? JSON.parse(db.get('shownJobs') || '{}') : {}
     const jobs = this.currentJobs().map((job) => this.view(job, shown))
     db.set('shownJobs', JSON.stringify(shown))
@@ -975,6 +1034,7 @@ export class Coordinator {
         report: replied.report ? JSON.parse(replied.report) : undefined,
       },
       ownerMessage: turn.body,
+      pictures: pictures.length ? pictures.map(({ id }) => id) : undefined,
     })
   }
 
@@ -987,7 +1047,7 @@ export class Coordinator {
     )
     const mine = last.map(({ output }) => (output ? String(JSON.parse(output)) : ''))
     const sent = this.store
-      .rows<{ body: string }>("SELECT body FROM outbox WHERE status='sent' AND at>=? ORDER BY id", last[0]?.started ?? 0)
+      .rows<{ body: string }>("SELECT body FROM outbox WHERE status='sent' AND picture IS NULL AND at>=? ORDER BY id", last[0]?.started ?? 0)
       .filter(({ body }) => !mine.some((text) => text.includes(body)))
       .slice(-8)
       .map(({ body }) => clip(body, 500))
@@ -1053,8 +1113,13 @@ export class Coordinator {
         const reports = this.reports(this.find(call.args.job).id, 3)
         return reports.length ? JSON.stringify(reports) : `Job ${call.args.job} has no reports yet.`
       }
+      if (call.name === 'look_at') {
+        const picture = this.store.picture(call.args.picture)
+        if (!picture) throw new Refusal(`There is no picture ${call.args.picture}, or it is too old and was removed.`)
+        return picture
+      }
       if (call.name === 'stay_quiet') {
-        if (turn.kind !== 'review' || !(made.again || !this.ownerWaits(turn)))
+        if (turn.kind !== 'review' || !(made.again || !this.awaited(turn)))
           throw new Refusal('The owner is waiting for an answer. Reply in plain text.')
         made.quiet = true
         return 'OK, nothing will be sent.'
@@ -1073,7 +1138,10 @@ export class Coordinator {
       let result: TurnResult | undefined
       let failure: Failure | undefined
       try {
-        result = await this.runtime.run(input, signal, onTool)
+        const files = worker
+          ? this.ownerPictures(turn.job!).map(({ id, path }) => ({ path, data: this.store.picture(id)!.data }))
+          : []
+        result = await this.runtime.run(files.length ? { ...input, files } : input, signal, onTool)
       } catch (error) {
         failure = classify(error)
         if ((signal.reason as Error | undefined)?.name === 'TimeoutError') failure.reason = 'it ran out of time'
@@ -1115,9 +1183,14 @@ export class Coordinator {
     return turn.kind === 'review' && !quiet && !again && !this.nothingNew(turn) && !!this.store.job(turn.job!)?.schedule
   }
 
-  /** Whether a review is about something the owner asked for, and not about a usual run of repeating work. */
-  private ownerWaits(review: Turn) {
-    return !this.store.job(review.job!)?.schedule || !!this.asked(review) || this.checkOwed(review.job!)
+  /** Whether a run is something the owner asked for, and not a usual run of repeating work. */
+  private ownerWaits(job: number, question?: string) {
+    return !this.store.job(job)?.schedule || !!question || this.checkOwed(job)
+  }
+
+  /** The same for a review, which is about such a run. */
+  private awaited(review: Turn) {
+    return this.ownerWaits(review.job!, this.asked(review))
   }
 
   /** Whether the owner asked for repeating work to run now and has not heard from it since. */
@@ -1189,12 +1262,15 @@ export class Coordinator {
       JSON.stringify(made.report ?? text),
       turn.id,
     )
+    if (result!.pictures) db.addPictures(turn.id, result!.pictures, this.now())
     const job = turn.job ? db.job(turn.job)! : undefined
     if (turn.kind === 'worker') return this.complete(turn, job!, made.report!)
     if (turn.kind === 'review') {
       if (!made.again) db.exec('UPDATE jobs SET redos=0 WHERE id=?', job!.id)
       const silent = made.quiet || (!text && (made.again || this.nothingNew(turn)))
-      if (!silent) this.tell(text || this.unwritten(job!), { job, report: turn.report, now: this.ownerWaits(turn) })
+      const about = { job, report: turn.report, now: this.awaited(turn) }
+      if (!silent) this.tell(text || this.unwritten(job!), about)
+      if (!silent && !made.again) this.showPictures(turn.report!, about)
       if (!made.again && this.ending(turn)) this.end(job!)
     } else {
       this.tell(text || this.notes(this.actions(turn.id)))
@@ -1204,6 +1280,15 @@ export class Coordinator {
       !db.one("SELECT 1 FROM turns WHERE kind='summary' AND status='queued'")
     )
       db.queue('summary', '')
+  }
+
+  /** Sends the pictures a report came with, after the text about it. */
+  private showPictures(report: number, about: { job?: Job; report: number | null; now: boolean }) {
+    for (const { id, caption } of this.store.rows<{ id: number; caption: string }>(
+      'SELECT id,caption FROM pictures WHERE turn=? AND length(data)>0 ORDER BY id',
+      report,
+    ))
+      this.tell(caption, { ...about, picture: id })
   }
 
   /** A repeating Job that is over becomes finished one-time work, so it can be asked about or set up again. */
@@ -1299,11 +1384,16 @@ export class Coordinator {
       )
     } else if (turn.kind === 'owner') {
       this.tell(
-        `Sorry, I couldn't answer "${clip(turn.body, 60)}": ${reason}. Try sending it again in a bit.`,
+        `Sorry, I couldn't answer ${this.quoted(turn)}: ${reason}. Try sending it again in a bit.`,
       )
     } else if (!this.nothingNew(turn)) {
       this.tell(this.unwritten(job!), { job, report: turn.report })
     }
+  }
+
+  /** How to refer to a message of the owner. */
+  private quoted({ body }: Turn) {
+    return body ? `"${clip(body, 60)}"` : 'your photo'
   }
 
   private unwritten(job: Job) {
@@ -1322,7 +1412,7 @@ export class Coordinator {
           : `I lost track of #${turn.job} partway, so I don't know if it finished.`
       return `${what} Want me to run it again?`
     }
-    const what = turn.kind === 'owner' ? `"${clip(turn.body, 60)}"` : `the update on #${turn.job}`
+    const what = turn.kind === 'owner' ? this.quoted(turn) : `the update on #${turn.job}`
     return status === 'needs_input'
       ? `I'm stuck on ${what} because T3 is asking a question. Answer it in T3, then say yes and I'll carry on. Say no and I'll drop it. I can't answer anything else until then.`
       : `I got cut off while working on ${what}. Want me to try again? I can't answer anything else until you say yes or no.`
@@ -1339,17 +1429,21 @@ export class Coordinator {
   }
 
   /** Queues a text. Unprompted news from a repeating Job waits until quiet hours are over, unless `now`. */
-  private tell(text: string, about: { job?: Job; report?: number | null; asks?: Question; now?: boolean } = {}) {
-    const { job, report = null, asks = null, now = false } = about
+  private tell(
+    text: string,
+    about: { job?: Job; report?: number | null; asks?: Question; now?: boolean; picture?: number } = {},
+  ) {
+    const { job, report = null, asks = null, now = false, picture = null } = about
     for (const body of split(text))
       this.store.exec(
-        'INSERT INTO outbox(body,job,revision,hold,report,asks,at) VALUES (?,?,?,?,?,?,?)',
+        'INSERT INTO outbox(body,job,revision,hold,report,asks,picture,at) VALUES (?,?,?,?,?,?,?,?)',
         body,
         job?.id ?? null,
         job?.revision ?? null,
         Number(!!job?.schedule && !job.urgent && !now),
         report,
         asks,
+        picture,
         this.now(),
       )
   }
@@ -1369,11 +1463,17 @@ export class Coordinator {
     let messageId: string
     try {
       const signal = AbortSignal.any([this.halt.signal, AbortSignal.timeout(30_000)])
-      messageId = (await this.channel.send(delivery.body, signal)).messageId
+      const picture = delivery.picture ? this.store.picture(delivery.picture) : undefined
+      messageId = (await this.channel.send(delivery.body, signal, picture)).messageId
     } catch (error) {
       const { outcome, retryAfterSeconds } = (error ?? {}) as SendFailure
       this.transact(() => {
         if (outcome === 'unsent') this.store.exec("UPDATE outbox SET status='queued' WHERE id=?", delivery.id)
+        else if (outcome === 'rejected' && delivery.picture)
+          this.store.exec(
+            "UPDATE outbox SET status='queued',picture=NULL,body='(A picture that could not be sent: '||body||')' WHERE id=?",
+            delivery.id,
+          )
         else {
           this.store.exec("UPDATE outbox SET status='uncertain' WHERE id=?", delivery.id)
           this.flagLost()

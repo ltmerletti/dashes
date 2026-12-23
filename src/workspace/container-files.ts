@@ -13,6 +13,7 @@ ROOT = "/workspace"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 FILE_BYTES = 65536
+PICTURE_BYTES = 3 * 1024 * 1024
 MAX_WARNINGS = 50
 skipped_count = 0
 
@@ -34,7 +35,7 @@ def open_dir(parts):
         os.close(current)
         raise
 
-def write_file(parent, name):
+def write_file(parent, name, limit=FILE_BYTES):
     try:
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if not stat.S_ISREG(info.st_mode):
@@ -46,8 +47,8 @@ def write_file(parent, name):
     fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
     try:
         with os.fdopen(fd, "wb") as dest:
-            dest.write(sys.stdin.buffer.read(FILE_BYTES + 1))
-            if dest.tell() > FILE_BYTES:
+            dest.write(sys.stdin.buffer.read(limit + 1))
+            if dest.tell() > limit:
                 raise ValueError("file exceeds size limit")
             os.fchmod(dest.fileno(), mode)
         os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -208,18 +209,33 @@ try:
             finally:
                 os.close(parent)
         else:
+            if action == "put":
+                for depth in range(1, len(parts)):
+                    above = open_dir(parts[:depth - 1])
+                    try:
+                        os.mkdir(parts[depth - 1], 0o700, dir_fd=above)
+                    except FileExistsError:
+                        pass
+                    finally:
+                        os.close(above)
             parent = open_dir(parts[:-1])
             try:
-                if action == "read":
+                if action in ("read", "look"):
                     with os.fdopen(os.open(parts[-1], READ, dir_fd=parent), "rb") as source:
                         if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                             raise ValueError("read requires a regular file")
-                        data = source.read(FILE_BYTES + 1)
-                        if len(data) > FILE_BYTES:
+                        limit = FILE_BYTES if action == "read" else PICTURE_BYTES
+                        data = source.read(limit + 1)
+                        if len(data) > limit:
                             raise ValueError("file exceeds size limit")
+                        if action == "look":
+                            import base64
+                            data = base64.b64encode(data)
                         sys.stdout.buffer.write(data)
                 elif action == "write":
                     write_file(parent, parts[-1])
+                elif action == "put":
+                    write_file(parent, parts[-1], PICTURE_BYTES)
                 else:
                     raise ValueError("unknown file operation")
             finally:

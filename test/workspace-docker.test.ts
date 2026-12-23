@@ -633,5 +633,167 @@ print("proxy-self-checks-ok")
       await run.cancel()
       await rm(stateDir, { recursive: true, force: true })
     }
+  }, 120_000)
+
+  test.runIf(process.env.DASHES_BROWSER_IMAGE)('the browser leaves a site alone once it refuses, and saves pictures', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'dashes-browser-'))
+    const image = process.env.DASHES_BROWSER_IMAGE
+    const options = { stateDir, ...dockerOptions(), image, memoryMb: 2048, ...browserLimits }
+    const server = `
+import http.server, struct, zlib
+def chunk(kind, data):
+    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+png = b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 300, 300, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress((b'\\0' + b'\\xff\\0\\0' * 300) * 300)) + chunk(b'IEND', b'')
+class Site(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open('asked.txt', 'a') as asked: asked.write(self.path + '\\n')
+        status, kind, body = 200, 'text/html', b'<title>Shop</title><p>Welcome</p><img src="/red.png" alt="A red square">'
+        if self.path == '/red.png': kind, body = 'image/png', png
+        if self.path.startswith('/search'): status, body = 403, b'<title>No</title>Access denied'
+        if self.path.startswith('/rules'): body = b'<p>Use by an unauthorized AI agent violates our terms.</p>'
+        self.send_response(status); self.send_header('content-type', kind); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *args): pass
+http.server.ThreadingHTTPServer(('127.0.0.1', 8080), Site).serve_forever()
+`
+    const run = await new DockerWorkspace(options).open('browser')
+    try {
+      await write(run, 'site.py', server)
+      const browse = async (args: string) => {
+        const command = `rm -f asked.txt; python3 site.py & trap "kill $!" EXIT; sleep 1; browse ${args}`
+        const { exitCode, stdout } = await run.execute({ op: 'shell', command })
+        const asked = await shell(run, 'grep -v favicon asked.txt || true')
+        return { exitCode, stdout, asked: asked.split('\n').filter(Boolean) }
+      }
+      const site = 'http://127.0.0.1:8080'
+
+      const seen = await browse(`--pictures shots ${site}/`)
+      expect(seen.stdout).toMatch(/shots\/1-page\.jpg \| \d+x\d+ \| the page as it looks/)
+      expect(seen.stdout).toContain('shots/1-1.jpg | 300x300 | A red square')
+      // The picture is the one the page loaded, not a second request.
+      expect(seen.asked).toEqual(['/', '/red.png'])
+      const look = await run.execute({ op: 'look', path: 'shots/1-1.jpg' })
+      expect(Buffer.from(look.stdout, 'base64').subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]))
+
+      expect(await browse(`${site}/search?q=pi`)).toMatchObject({
+        exitCode: 1,
+        stdout: expect.stringContaining('This site refused the browser'),
+        asked: ['/search?q=pi'],
+      })
+      expect(await browse(`${site}/search?q=pie`)).toMatchObject({
+        exitCode: 1,
+        stdout: expect.stringContaining('Not opened, because 127.0.0.1/search turned the browser away'),
+        asked: [],
+      })
+      expect((await browse(`--anyway ${site}/search?q=pie`)).asked).toEqual(['/search?q=pie'])
+      expect((await browse(`${site}/item`)).exitCode).toBe(0)
+
+      expect((await browse(`${site}/rules`)).stdout).toContain('says AI agents may not use it')
+      expect(await browse(`--anyway ${site}/`)).toMatchObject({ exitCode: 1, asked: [] })
+    } finally {
+      await run.cancel()
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  }, 180_000)
+
+  test.runIf(process.env.DASHES_BROWSER_IMAGE)('a check asks the owner, and their tap clears it for the next run', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'dashes-page-'))
+    const image = process.env.DASHES_BROWSER_IMAGE
+    const options = { stateDir, ...dockerOptions(), image, memoryMb: 2048, ...browserLimits }
+    const server = `
+import http.server
+BOX = b'<button style="width:600px;height:200px" onclick="document.cookie=\\'%s=ok;path=/\\';location.reload()">tick</button>'
+CONTENT = b'<p>%s deals</p>'
+class Site(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        jar = self.headers.get('Cookie') or ''
+        name = 'frame' if 'frame' in self.path else 'plain'
+        passed = name + '=ok' in jar
+        if self.path == '/box':
+            return self.reply(200, 'text/html', BOX % b'frame')
+        if passed:
+            return self.reply(200, 'text/html', b'<title>Deals</title>' + CONTENT % name.encode())
+        # A check page: the frame one has a box in a frame, the plain one only a box for a person.
+        frame = b'<iframe src="/box" style="width:600px;height:200px;border:0"></iframe><script>setTimeout(() => location.reload(), 1500)</script>' if name == 'frame' else (BOX % b'plain')
+        self.reply(200, 'text/html', b'<title>Just a moment...</title>' + frame)
+    def reply(self, status, kind, body):
+        self.send_response(status); self.send_header('content-type', kind); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *args): pass
+http.server.ThreadingHTTPServer(('127.0.0.1', 8080), Site).serve_forever()
+`
+    const run = await new DockerWorkspace(options).open('browser')
+    const page = new URL(run.page!).pathname
+    const at = (path: string) => `http://127.0.0.1:${new URL(run.page!).port}${page}${path}`
+    try {
+      await write(run, 'site.py', server)
+      // The site has to outlive the command, because the page is used after it returns.
+      expect(await shell(run, 'nohup python3 site.py >/dev/null 2>&1 & sleep 1; echo up')).toBe('up')
+
+      const asked = await run.execute({ op: 'shell', command: 'browse http://127.0.0.1:8080/plain' })
+      expect(asked.exitCode, asked.stderr).toBe(1)
+      expect(asked.stdout).toContain('This site wants to check that a person is there')
+      const link = /A page for the owner is open: (\S+)/.exec(asked.stdout)?.[1]
+      expect(link).toBeTruthy()
+
+      let view = await fetch(at('')).catch(() => undefined)
+      for (let i = 0; i < 20 && !view; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        view = await fetch(at('')).catch(() => undefined)
+      }
+      const log = (await run.execute({ op: 'read', path: '.browser/handoff.log' })).stdout
+      expect(view?.status, log).toBe(200)
+      expect(await view!.text()).toContain('Done')
+      expect((await fetch(at('/nope'))).status).toBe(404)
+      const shot = await fetch(at('/shot'))
+      expect(shot.headers.get('content-type')).toBe('image/jpeg')
+      expect((await shot.arrayBuffer()).byteLength).toBeGreaterThan(1000)
+
+      // A tap is passed to the page at the same place, which is where the box is.
+      const tap = await fetch(at('/act'), { method: 'POST', body: JSON.stringify({ what: 'tap', x: 0.02, y: 0.03, size: 1440 }) })
+      expect((await tap.json()).note).toBe('')
+      let title = ''
+      for (let i = 0; i < 40 && title !== 'Deals'; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        title = JSON.parse(await (await fetch(at('/state'))).text()).title
+      }
+      expect(title).toBe('Deals')
+
+      expect((await (await fetch(at('/act'), { method: 'POST', body: JSON.stringify({ what: 'done' }) })).json()).note).toContain('Saving')
+      for (let i = 0; i < 40; i++) {
+        const state = JSON.parse((await run.execute({ op: 'read', path: '.browser/handoff.json' })).stdout)
+        if (!state.pid) break
+        await new Promise((resolve) => setTimeout(resolve, 250))
+      }
+      expect((await run.execute({ op: 'read', path: '.browser/cleared.json' })).exitCode).toBe(0)
+      expect((await run.execute({ op: 'read', path: '.browser/cookies.json' })).stdout).toContain('plain')
+
+      // The page the owner got through is opened first, and no longer held back.
+      const after = await run.execute({ op: 'shell', command: 'browse http://127.0.0.1:8080/plain' })
+      expect(after.exitCode, after.stdout).toBe(0)
+      expect(after.stdout).toContain('plain deals')
+    } finally {
+      await run.cancel()
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  }, 240_000)
+
+  test('pictures go into a workspace and come back out unchanged', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'dashes-pictures-'))
+    const run = await new DockerWorkspace({ stateDir, ...dockerOptions() }).open('pictures')
+    try {
+      // Larger than the usual limit on a command's output.
+      const data = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(2 * 1024 * 1024, 7)]).toString('base64')
+      expect((await run.execute({ op: 'put', path: 'from-owner/1.jpeg', content: data })).exitCode).toBe(0)
+      expect(await shell(run, 'stat -c %s from-owner/1.jpeg')).toBe(String(2 * 1024 * 1024 + 3))
+      expect((await run.execute({ op: 'look', path: 'from-owner/1.jpeg' })).stdout.trim()).toBe(data)
+      await shell(run, 'ln -s /etc/hostname link.jpg; head -c 4000000 /dev/zero > big.jpg')
+      for (const path of ['gone.jpg', 'link.jpg', 'big.jpg']) {
+        const refused = await run.execute({ op: 'look', path })
+        expect([path, refused.exitCode === 0, refused.stdout]).toEqual([path, false, ''])
+        expect(refused.stderr).not.toBe('')
+      }
+    } finally {
+      await run.cancel()
+      await rm(stateDir, { recursive: true, force: true })
+    }
   }, 60_000)
 })

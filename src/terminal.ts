@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { clearLine, createInterface, cursorTo, type Interface } from 'node:readline'
 import type { Channel, Inbound } from './contracts.js'
+import type { Picture } from './picture.js'
 
 export interface TerminalOptions {
   input?: NodeJS.ReadableStream
@@ -17,6 +21,8 @@ export class TerminalChannel implements Channel {
   private readonly input: NodeJS.ReadableStream
   private readonly output: NodeJS.WritableStream & { isTTY?: boolean }
   private sent = 0
+  /** For pictures, which a terminal cannot show. */
+  private folder: string | undefined
   private reader: Interface | undefined
 
   constructor({ input = process.stdin, output = process.stdout }: TerminalOptions = {}) {
@@ -63,7 +69,13 @@ export class TerminalChannel implements Channel {
     }
   }
 
-  async send(text: string) {
+  async send(text: string, _signal?: AbortSignal, picture?: Picture) {
+    if (picture) {
+      this.folder ??= mkdtempSync(join(tmpdir(), 'dashes-pictures-'))
+      const file = join(this.folder, `${this.sent + 1}.${picture.type.split('/')[1]}`)
+      writeFileSync(file, Buffer.from(picture.data, 'base64'), { mode: 0o600 })
+      text += `\n${file}`
+    }
     const label = `[${++this.sent}] `
     // Model output must not control the terminal.
     const safe = text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')

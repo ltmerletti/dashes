@@ -1,9 +1,15 @@
+import type { Picture } from './picture.js'
+
 /** One paired conversation per channel. Persist acceptance before advancing the offset. */
 export interface Inbound {
   updateId: number
   messageId: string
+  /** Empty for a photo sent without words. */
   text: string
   replyTo?: string
+  pictures?: Picture[]
+  /** Set if there was something in it that could not be read, such as a voice message. */
+  unread?: string
 }
 
 /** An offset is forgotten after this long without a message, because the channel may renumber. */
@@ -20,7 +26,8 @@ export interface SendFailure {
 
 export interface Channel {
   receive(offset: number, accept: (event: Inbound) => Promise<void>, signal: AbortSignal): Promise<void>
-  send(text: string, signal: AbortSignal): Promise<{ messageId: string }>
+  /** With a picture, the text is its caption. */
+  send(text: string, signal: AbortSignal, picture?: Picture): Promise<{ messageId: string }>
 }
 
 /** A tool Dashes gives the agent. The set for each role is fixed when the service starts. */
@@ -33,9 +40,10 @@ export interface ToolSpec {
 
 /**
  * Handles one tool call made during a turn. The arguments are whatever the model sent, so validate them.
- * Resolve with a short receipt for the model. Reject to refuse, with a message that says how to fix it.
+ * Resolve with a short receipt for the model, or a picture for it to look at. Reject to refuse, with a
+ * message that says how to fix it.
  */
-export type ToolHandler = (name: string, args: unknown) => Promise<string>
+export type ToolHandler = (name: string, args: unknown) => Promise<string | Picture>
 
 /** Extras a Job can be given on top of a shell. */
 export type WorkerTool = 'browser'
@@ -50,6 +58,8 @@ export interface TurnInput {
   tools?: WorkerTool[]
   /** For a worker that is in charge of a repeating Job and has helpers. */
   lead?: boolean
+  /** Put into a worker's files before it starts. Paths are inside its workspace. */
+  files?: { path: string; data: string }[]
   /** What the thread is called in T3. */
   title?: string
 }
@@ -66,6 +76,8 @@ export interface TurnResult {
   /** The agent's last message. Empty if it ended without one. */
   text: string
   activity?: Activity
+  /** The pictures its last report named. */
+  pictures?: (Picture & { caption: string })[]
   /** In dollars, helpers included. Missing if it is not known. An error can carry it too. */
   cost?: number
   /**

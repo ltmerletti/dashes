@@ -19,7 +19,7 @@ import {
 } from 'node:fs'
 import { createServer, type AddressInfo } from 'node:net'
 import { homedir } from 'node:os'
-import { join, resolve, sep } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 
@@ -187,6 +187,8 @@ function serverSettings(driver: string, binaryPath: string, sessions: string, mo
     ['HOME', homedir()],
     ['PATH', process.env.PATH ?? ''],
     ['PI_CODING_AGENT_SESSION_DIR', sessions],
+    // Kept with the rest of the test, and away from the owner's own Dashes.
+    ['OPENCODE_DB', join(dirname(sessions), 'opencode.db')],
   ])
   for (const entry of flags.env) {
     const [name, ...rest] = entry.split('=')

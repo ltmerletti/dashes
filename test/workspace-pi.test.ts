@@ -72,7 +72,7 @@ test('the Pi extension fails closed without a bound socket', () => {
         '--no-mcp',
         '--no-approve',
         '--no-context-files',
-        'workspace_shell,workspace_read,workspace_write,workspace_list',
+        'workspace_shell,workspace_read,workspace_write,workspace_look,workspace_list',
       ]),
     )
   } finally {
@@ -96,6 +96,7 @@ test.runIf(socketTests)(
         'workspace_shell',
         'workspace_read',
         'workspace_write',
+        'workspace_look',
         'workspace_list',
       ])
       const read = tools.find(({ name }) => name === 'workspace_read')!
@@ -167,6 +168,7 @@ test.runIf(Boolean(process.env.DASHES_PI_BINARY))(
         expect(match, evidence).not.toBeNull()
         expect(JSON.parse(match![1]).sort()).toEqual([
           'workspace_list',
+          'workspace_look',
           'workspace_read',
           'workspace_shell',
           'workspace_write',

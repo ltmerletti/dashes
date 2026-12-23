@@ -169,6 +169,88 @@ describe('TelegramChannel.receive', () => {
     expect(requestedOffsets).toEqual([5, 14])
   })
 
+  it('fetches photos, takes ones sent together as one message, and names what it cannot read', async () => {
+    const controller = new AbortController()
+    const accepted: Inbound[] = []
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+    const polls: unknown[] = []
+    const files: string[] = []
+    const withFields = (id: number, fields: Record<string, unknown>) => {
+      const update = makeMessageUpdate(id, { text: null })
+      Object.assign(update.message as object, fields)
+      return update
+    }
+    const photo = (name: string) => [
+      { file_id: `${name}-small`, file_size: 100 },
+      { file_id: `${name}-large`, file_size: 200 },
+      { file_id: `${name}-huge`, file_size: 9_000_000 },
+    ]
+    const fakeFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input)
+      if (url.includes('/file/bot')) {
+        files.push(url.split('/').at(-1)!)
+        return files.length === 1 ? new Response('busy', { status: 500 }) : new Response(jpeg)
+      }
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      if (url.endsWith('/getFile')) return jsonResponse({ ok: true, result: { file_path: `photos/${body.file_id}` } })
+      polls.push(body.offset)
+      if (polls.length > 1) {
+        controller.abort()
+        return jsonResponse({ ok: true, result: [] })
+      }
+      return jsonResponse({
+        ok: true,
+        result: [
+          withFields(1, { photo: photo('a'), caption: 'one like this', media_group_id: 'g' }),
+          withFields(2, { photo: photo('b'), media_group_id: 'g' }),
+          withFields(3, { document: { file_id: 'c', mime_type: 'image/jpeg' } }),
+          withFields(4, { voice: { file_id: 'v' } }),
+          withFields(5, { new_chat_title: 'hi' }),
+        ],
+      })
+    }
+    const errors = vi.fn()
+    const channel = new TelegramChannel({
+      token: TEST_TOKEN,
+      chatId: TEST_CHAT_ID,
+      userId: TEST_USER_ID,
+      fetch: fakeFetch,
+      sleep: async () => {},
+      onPollError: errors,
+    })
+    await channel.receive(1, async (event) => void accepted.push(event), controller.signal)
+
+    const picture = { type: 'image/jpeg', data: jpeg.toString('base64') }
+    expect(accepted).toEqual([
+      { updateId: 2, messageId: '10', text: 'one like this', pictures: [picture, picture] },
+      { updateId: 3, messageId: '30', text: '', pictures: [picture] },
+      { updateId: 4, messageId: '40', text: '', unread: 'voice message' },
+    ])
+    expect(files).toEqual(['a-large', 'a-large', 'b-large', 'c'])
+    expect(polls).toEqual([1, 6])
+    // The address of a file holds the bot's token.
+    expect(JSON.stringify(errors.mock.calls.map(([error]) => [String(error), String(error.cause)]))).not.toContain('FAKE')
+  })
+
+  it('sends a picture with its caption', async () => {
+    let sent: { url: string; body: FormData } | undefined
+    const channel = new TelegramChannel({
+      token: TEST_TOKEN,
+      chatId: TEST_CHAT_ID,
+      userId: TEST_USER_ID,
+      fetch: async (input, init) => {
+        sent = { url: String(input), body: init?.body as FormData }
+        return jsonResponse({ ok: true, result: { message_id: 7 } })
+      },
+    })
+    const picture = { type: 'image/png', data: Buffer.from('pixels').toString('base64') }
+    expect(await channel.send('The front', new AbortController().signal, picture)).toEqual({ messageId: '7' })
+    expect(sent!.url).toMatch(/\/sendPhoto$/)
+    expect(sent!.body.get('caption')).toBe('The front')
+    const file = sent!.body.get('photo') as File
+    expect([file.type, file.name, await file.text()]).toEqual(['image/png', 'photo.png', 'pixels'])
+  })
+
   it('does not advance past an update when accept throws', async () => {
     const controller = new AbortController()
     let calls = 0

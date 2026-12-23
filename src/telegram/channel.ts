@@ -1,10 +1,20 @@
 import { OFFSET_LIFETIME_MS, type Channel, type Inbound } from '../contracts.js'
-import { assertValidId, BotApiClient, computeBackoffMs, defaultSleep, telegramMessageSchema } from './api.js'
+import { PICTURE_BYTES, pictureType, type Picture } from '../picture.js'
+import {
+  assertValidId,
+  BotApiClient,
+  computeBackoffMs,
+  defaultSleep,
+  telegramMessageSchema,
+  type TelegramMessage,
+  type TelegramUpdate,
+} from './api.js'
 import { TelegramApiError } from './errors.js'
 
 const DEFAULT_POLL_TIMEOUT_SECONDS = 30
 const DEFAULT_BASE_BACKOFF_MS = 500
 const DEFAULT_MAX_BACKOFF_MS = 30_000
+const DOWNLOAD_TRIES = 3
 
 export interface TelegramChannelOptions {
   token: string
@@ -112,31 +122,78 @@ export class TelegramChannel implements Channel {
       if (updates.length > 0) lastUpdate = Date.now()
       const ordered = [...updates].sort((a, b) => a.update_id - b.update_id)
 
-      for (const update of ordered) {
+      for (const updates of this.together(ordered.filter(({ update_id }) => update_id >= nextOffset))) {
+        const inbound = await this.toInbound(updates, signal)
         if (signal.aborted) {
           return
         }
-        if (update.update_id < nextOffset) {
-          continue
-        }
-
-        const inbound = this.toInbound(update.update_id, update.message)
-        if (inbound === undefined) {
-          nextOffset = update.update_id + 1
-          continue
-        }
-
-        await accept(inbound)
-        nextOffset = update.update_id + 1
+        if (inbound !== undefined) await accept(inbound)
+        nextOffset = updates.at(-1)!.update_id + 1
       }
     }
   }
 
-  send(text: string, signal: AbortSignal): Promise<{ messageId: string }> {
-    return this.api.sendMessage({ chatId: this.chatId, text }, signal)
+  send(text: string, signal: AbortSignal, picture?: Picture): Promise<{ messageId: string }> {
+    return this.api.sendMessage({ chatId: this.chatId, text, ...(picture && { picture }) }, signal)
   }
 
-  private toInbound(updateId: number, rawMessage: unknown): Inbound | undefined {
+  /** Photos sent in one go arrive as separate messages in a row. They are one message to the owner. */
+  private together(updates: TelegramUpdate[]): TelegramUpdate[][] {
+    const groups: TelegramUpdate[][] = []
+    let last: string | undefined
+    for (const update of updates) {
+      const group = this.ownMessage(update.message)?.media_group_id
+      if (group !== undefined && group === last) groups.at(-1)!.push(update)
+      else groups.push([update])
+      last = group
+    }
+    return groups
+  }
+
+  private async toInbound(updates: TelegramUpdate[], signal: AbortSignal): Promise<Inbound | undefined> {
+    const messages = updates.flatMap(({ message }) => this.ownMessage(message) ?? [])
+    const [first] = messages
+    if (first === undefined) return undefined
+
+    const pictures: Picture[] = []
+    let unread: string | undefined
+    for (const message of messages) {
+      const file = photoIn(message)
+      if (file) {
+        const picture = await this.download(file, signal)
+        if (picture) pictures.push(picture)
+        else unread = 'photo'
+      } else unread ??= KINDS.find(([kind]) => message[kind] !== undefined)?.[1]
+    }
+    const text = messages.map((message) => message.text ?? message.caption ?? '').filter(Boolean).join('\n')
+    if (!text && !pictures.length && !unread) return undefined
+
+    return {
+      updateId: updates.at(-1)!.update_id,
+      messageId: String(first.message_id),
+      text,
+      ...(pictures.length && { pictures }),
+      ...(unread && { unread }),
+      ...(first.reply_to_message && { replyTo: String(first.reply_to_message.message_id) }),
+    }
+  }
+
+  private async download(fileId: string, signal: AbortSignal): Promise<Picture | undefined> {
+    for (let attempt = 0; attempt < DOWNLOAD_TRIES && !signal.aborted; attempt++) {
+      if (attempt) await this.sleep(computeBackoffMs(attempt, this.baseBackoffMs, this.maxBackoffMs), signal)
+      try {
+        const bytes = await this.api.getFile(fileId, AbortSignal.any([signal, AbortSignal.timeout(30_000)]))
+        const type = pictureType(bytes)
+        if (!type || bytes.length > PICTURE_BYTES) return undefined
+        return { type, data: Buffer.from(bytes).toString('base64') }
+      } catch (error) {
+        if (!signal.aborted) this.onPollError?.(error)
+      }
+    }
+  }
+
+  /** The message if the owner wrote it in their private chat. */
+  private ownMessage(rawMessage: unknown): TelegramMessage | undefined {
     const parsed = telegramMessageSchema.safeParse(rawMessage)
     if (!parsed.success) {
       return undefined
@@ -155,18 +212,21 @@ export class TelegramChannel implements Channel {
     if (String(message.from.id) !== this.userId) {
       return undefined
     }
-    if (message.text === undefined) {
-      return undefined
-    }
-
-    const inbound: Inbound = {
-      updateId,
-      messageId: String(message.message_id),
-      text: message.text,
-    }
-    if (message.reply_to_message !== undefined) {
-      inbound.replyTo = String(message.reply_to_message.message_id)
-    }
-    return inbound
+    return message
   }
+}
+
+/** What the owner is told about messages that cannot be read. */
+const KINDS = [
+  ['voice', 'voice message'],
+  ['audio', 'audio file'],
+  ['video', 'video'],
+  ['video_note', 'video'],
+  ['document', 'file'],
+] as const
+
+/** The largest version of a photo that is small enough, or a picture sent as a file. */
+function photoIn({ photo = [], document }: TelegramMessage): string | undefined {
+  const files = document?.mime_type?.startsWith('image/') ? [document] : photo
+  return files.findLast(({ file_size = 0 }) => file_size <= PICTURE_BYTES)?.file_id
 }

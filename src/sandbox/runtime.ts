@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import type { AgentRuntime, ToolHandler, ToolSpec, TurnInput, TurnResult } from '../contracts.js'
 import type { DockerWorkspace, WorkspaceRun } from '../workspace/docker-workspace.js'
 import { bindPiWorkspace } from '../workspace/pi-binding.js'
+import { seen } from '../workspace/pi-extension.js'
 import { helperPrompt, parseParts, parseReport, type Report } from '../protocol.js'
 import { isThread, publishBinding, resetBindings } from './bindings.js'
 import { sessionCost } from './cost.js'
@@ -159,6 +160,10 @@ export class SandboxRuntime implements AgentRuntime {
       cleanup.push(() => signal.removeEventListener('abort', over))
       const run = await workspace.open(`job-${jobId}`, life.signal)
       cleanup.push(() => run.cancel())
+      const closePage = () =>
+        run.page
+          ? run.execute({ op: 'shell', command: 'node /opt/browser/handoff.js --close' }).catch(() => undefined)
+          : Promise.resolve()
       const { watched, activity, keep } = observed(run)
       save = keep
       const pipe = await bindPiWorkspace(watched)
@@ -166,8 +171,19 @@ export class SandboxRuntime implements AgentRuntime {
       const directory = await mkdtemp('/tmp/dashes-tools-')
       cleanup.push(() => rm(directory, { recursive: true, force: true }))
       const toolSocket = join(directory, 'tools.sock')
-      const handler: ToolHandler = async (name, args) =>
-        leads && name === 'delegate' ? this.delegate(input, args, watched, stopped.signal, bill) : onTool(name, args)
+      for (const { path, data } of input.files ?? []) {
+        const put = await run.execute({ op: 'put', path, content: data }, signal)
+        if (put.exitCode !== 0) throw new Error(`A photo from the owner could not be saved: ${put.stderr}`)
+      }
+      let pictures: TurnResult['pictures']
+      const handler: ToolHandler = async (name, args) => {
+        if (leads && name === 'delegate') return this.delegate(input, args, watched, stopped.signal, bill)
+        // Taken now, while the agent can still fix a wrong name and the files still exist.
+        const taken = name === 'finish' ? await takePictures(watched, args) : undefined
+        const reply = await onTool(name, args)
+        if (name === 'finish') pictures = taken
+        return reply
+      }
       cleanup.push(await serveTools(toolSocket, handler))
       const binding = publishBinding(home, slot.folder, {
         role: 'worker',
@@ -189,10 +205,15 @@ export class SandboxRuntime implements AgentRuntime {
       return {
         ...result,
         activity,
+        pictures,
         cost: bill.dollars,
         settle: async (accepted) => {
           try {
-            if (accepted) await run.checkpoint()
+            if (accepted) {
+              // The page holds the browser's files, so it goes before they are saved.
+              await closePage()
+              await run.checkpoint()
+            }
           } finally {
             await release()
           }
@@ -295,6 +316,18 @@ export class SandboxRuntime implements AgentRuntime {
   }
 }
 
+/** Reads the pictures a report names out of the sandbox. */
+async function takePictures(run: WorkspaceRun, args: unknown): Promise<TurnResult['pictures']> {
+  if (!(args as { pictures?: unknown } | undefined)?.pictures) return undefined
+  const taken = []
+  for (const { path, caption } of parseReport('finish', args).pictures ?? []) {
+    const file = await run.execute({ op: 'look', path })
+    if (file.exitCode !== 0) throw new Error(`Could not read the picture ${path}: ${file.stderr.trim()}`)
+    taken.push({ ...seen(file.stdout), caption })
+  }
+  return taken
+}
+
 /** Counts what the worker does, and can shut the door before its files are saved. */
 function observed(run: WorkspaceRun) {
   const activity = { commands: 0, failedCommands: 0 }
@@ -303,6 +336,7 @@ function observed(run: WorkspaceRun) {
   let last: Promise<unknown> = Promise.resolve()
   const watched: WorkspaceRun = {
     signal: run.signal,
+    page: run.page,
     checkpoint: () => run.checkpoint(),
     cancel: () => run.cancel(),
     async execute(operation, signal) {
@@ -323,6 +357,8 @@ function observed(run: WorkspaceRun) {
   const keep = async () => {
     closed = true
     await last
+    // A page still open would save its browser half written, and with it the files it holds.
+    if (run.page) await run.execute({ op: 'shell', command: 'node /opt/browser/handoff.js --close' }).catch(() => undefined)
     await run.checkpoint()
   }
   return { watched, activity, keep }

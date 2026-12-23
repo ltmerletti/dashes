@@ -19,6 +19,8 @@ export const browserLimits = {
   pidsLimit: 1024,
   openFiles: 8192,
   tmpSizeMb: 512,
+  // The page a person taps on, which the owner opens from their phone.
+  page: true,
   egress: {
     requestTimeoutMs: 300_000,
     maxConnections: 200,
@@ -93,12 +95,13 @@ export function createService(
     workspaceSizeMb: disk(sandbox.browserMemoryMb),
     ...browserLimits,
   })
+  const slots = [...config.workerProjects, ...(config.spareProject ? [config.spareProject] : [])]
   // Each needs the other: T3 asks which project a Job's run was given, and the sandbox starts T3 turns.
   const t3 = t3Runtime(config, token, (jobId) => runtime.projectForJob(jobId))
   const runtime = new SandboxRuntime(t3, {
     home,
     mainFolder: config.mainProject.folder,
-    slots: config.workerProjects,
+    slots,
     helperSlots: config.helperProjects,
     mainTools,
     workerTools,
@@ -108,6 +111,7 @@ export function createService(
   })
   const app = new Coordinator(store, runtime, channel, {
     maxWorkers: config.workerProjects.length,
+    spareWorkers: slots.length - config.workerProjects.length,
     helpers: config.helperProjects.length > 0,
     timezone: config.timezone,
     quietHours: config.quietHours,
@@ -121,7 +125,7 @@ export function createService(
       const both = AbortSignal.any([signal, stopped.signal])
       await workspace.sweep()
       await runtime.start()
-      await t3.settleWorkers([...config.workerProjects, ...config.helperProjects].map(({ projectId }) => projectId), signal)
+      await t3.settleWorkers([...slots, ...config.helperProjects].map(({ projectId }) => projectId), signal)
       try {
         const clock = setInterval(() => {
           try {

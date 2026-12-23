@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type { WorkerTool } from './contracts.js'
+import type { Picture } from './picture.js'
 import type { Schedule } from './schedule.js'
 
 export interface Job {
@@ -46,6 +47,8 @@ export interface Turn {
 export interface Delivery {
   id: number
   body: string
+  /** The picture that `body` is the caption of. */
+  picture: number | null
 }
 export const NEVER = Number.MAX_SAFE_INTEGER
 
@@ -111,6 +114,17 @@ const migrations = [
   ALTER TABLE turns ADD COLUMN cost REAL;`,
 
   `ALTER TABLE jobs ADD COLUMN reminder INTEGER NOT NULL DEFAULT 0;`,
+
+  `CREATE TABLE asks (
+    job INTEGER NOT NULL REFERENCES jobs(id), turn INTEGER NOT NULL REFERENCES turns(id),
+    PRIMARY KEY(job,turn)
+  ) WITHOUT ROWID;
+  CREATE TABLE pictures (
+    id INTEGER PRIMARY KEY, turn INTEGER NOT NULL REFERENCES turns(id), caption TEXT NOT NULL,
+    type TEXT NOT NULL, data BLOB NOT NULL, at INTEGER NOT NULL
+  );
+  CREATE INDEX turn_pictures ON pictures(turn);
+  ALTER TABLE outbox ADD COLUMN picture INTEGER REFERENCES pictures(id);`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */
@@ -176,7 +190,7 @@ export class Store {
     return this.jobs('id=?', id)[0]
   }
   queue(kind: Turn['kind'], body: string, link: { job?: Job; replyTo?: string; report?: number } = {}) {
-    this.exec(
+    const { lastInsertRowid } = this.exec(
       'INSERT INTO turns(kind,body,job,revision,reply_to,report) VALUES (?,?,?,?,?,?)',
       kind,
       body,
@@ -185,6 +199,27 @@ export class Store {
       link.replyTo ?? null,
       link.report ?? null,
     )
+    return Number(lastInsertRowid)
+  }
+  /** Keeps the pictures the owner sent, or a report came with. After a month only their captions are left. */
+  addPictures(turn: number, pictures: (Picture & { caption?: string })[], now: number) {
+    this.exec("UPDATE pictures SET data=x'' WHERE at<?", now - 30 * 24 * 60 * 60_000)
+    for (const { caption = '', type, data } of pictures)
+      this.exec(
+        'INSERT INTO pictures(turn,caption,type,data,at) VALUES (?,?,?,?,?)',
+        turn,
+        caption,
+        type,
+        Buffer.from(data, 'base64'),
+        now,
+      )
+  }
+  picture(id: number): Picture | undefined {
+    const row = this.one<{ type: string; data: Uint8Array }>(
+      'SELECT type,data FROM pictures WHERE id=? AND length(data)>0',
+      id,
+    )
+    return row && { type: row.type, data: Buffer.from(row.data).toString('base64') }
   }
   /**
    * T3 recognises a repeated request only within one sign-in. After a new one, unfinished chat turns

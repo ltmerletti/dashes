@@ -43,6 +43,8 @@ export interface SetupChoices {
   /** The real Pi or OpenCode. */
   agentBinary: string
   timezone: string
+  /** Null for none. Left out, it stays as it was. */
+  quietHours?: Settings['quietHours']
   workers?: number
   /** Called once the launcher and the folder for Pi's sessions exist. Returns the T3 provider entry that uses them, and a model. */
   chooseProvider(
@@ -71,6 +73,7 @@ export async function configure(home: string, choices: SetupChoices, signal?: Ab
   const workerProjects = []
   for (let n = 1; n <= (choices.workers ?? 2); n++)
     workerProjects.push(await project(`worker-${n}`, `Dashes worker ${n}`))
+  const spareProject = await project('worker-spare', 'Dashes worker for you')
   const helperProjects = []
   for (let n = 1; n <= HELPERS; n++) helperProjects.push(await project(`helper-${n}`, `Dashes helper ${n}`))
   const before = existsSync(join(home, 'config.json'))
@@ -81,12 +84,14 @@ export async function configure(home: string, choices: SetupChoices, signal?: Ab
     t3: { endpoint: choices.endpoint, environmentId },
     mainProject,
     workerProjects,
+    spareProject,
     helperProjects,
     ...chosen,
     agent: choices.agent,
     agentBinary: choices.agentBinary,
     timezone: choices.timezone,
     ...(before && { quietHours: before.quietHours }),
+    ...(choices.quietHours !== undefined && { quietHours: choices.quietHours }),
     sandbox: { ...before?.sandbox, ...sandbox },
   })
   replacePrivate(home, 'config.json', JSON.stringify(config, null, 2) + '\n')
