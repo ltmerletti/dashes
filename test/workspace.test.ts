@@ -1,8 +1,8 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, open, readFile, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, test, vi } from 'vitest'
-import { DockerInterrupted, type DockerRequest } from '../src/workspace/docker-cli.js'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import { dockerCli, DockerInterrupted, type DockerRequest } from '../src/workspace/docker-cli.js'
 import { DockerWorkspace, type DockerWorkspaceOptions } from '../src/workspace/docker-workspace.js'
 import { SOCKET_TIMEOUT_MS } from '../src/workspace/pi-binding.js'
 
@@ -47,7 +47,10 @@ async function harness(
   dirs.push(stateDir)
   const docker = vi.fn<DockerRequest>(async (args, limits) => {
     if (args[0] === 'image') return ok(IMAGE_ID + ' linux 0\n')
-    return handle(args, limits)
+    const result = await handle(args, limits)
+    if (!limits.outputFile) return result
+    await limits.outputFile.writeFile(result.stdout)
+    return { ...result, stdout: Buffer.alloc(0) }
   })
   const workspace = new DockerWorkspace({ stateDir, requestLimit: 2, ...extra }, docker)
   return { workspace, docker, stateDir }
@@ -287,11 +290,11 @@ test('an ambiguous Docker create keeps its lock, and the next run cleans up firs
 })
 
 test('restores only the checkpoint explicitly promoted by the controller and logs warnings', async () => {
-  let restored: Buffer | undefined
+  let restored: string | undefined
   let snapshots = 0
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   const { workspace, stateDir } = await harness(async (args, limits) => {
-    if (args.at(-1) === 'restore') restored = limits.input
+    if (args.at(-1) === 'restore') restored = await readFile(limits.inputFile!, 'utf8')
     if (args.at(-1) === 'snapshot') return ok('snapshot ' + ++snapshots, "warning: skipped symlink 'link'\n")
     return ok()
   })
@@ -301,7 +304,7 @@ test('restores only the checkpoint explicitly promoted by the controller and log
   expect(warn).toHaveBeenCalledWith("warning: skipped symlink 'link'")
   expect(await readFile(join(stateDir, 'job.tar'), 'utf8')).toBe('snapshot 1')
   const second = await workspace.open('job')
-  expect(restored?.toString()).toBe('snapshot 1')
+  expect(restored).toBe('snapshot 1')
   await second.cancel()
   expect(await readFile(join(stateDir, 'job.tar'), 'utf8')).toBe('snapshot 1')
   expect(snapshots).toBe(1)
@@ -332,4 +335,60 @@ test('keeps a finished snapshot when the turn runs out of time while the sandbox
   const run = await workspace.open('job', turn.signal)
   await run.checkpoint()
   expect(await readFile(join(stateDir, 'job.tar'), 'utf8')).toBe('done')
+})
+
+describe('files too big for memory', () => {
+  /** Stands in for the Docker CLI. It copies its input to its output. */
+  async function copier() {
+    const dir = await mkdtemp(join(tmpdir(), 'dashes-cli-unit-'))
+    dirs.push(dir)
+    const binary = join(dir, 'docker')
+    await writeFile(binary, '#!/bin/sh\ncat\n', { mode: 0o700 })
+    return { dir, docker: dockerCli(binary, join(dir, 'docker.sock'), dir) }
+  }
+  const MB = 1024 ** 2
+
+  test('go to and from Docker without being loaded', async () => {
+    const { dir, docker } = await copier()
+    const from = join(dir, 'from')
+    await writeFile(from, 'start')
+    await truncate(from, 600 * MB)
+    const to = await open(join(dir, 'to'), 'wx+')
+    let most = 0
+    const before = process.memoryUsage().rss
+    const watch = setInterval(() => (most = Math.max(most, process.memoryUsage().rss - before)), 5)
+    try {
+      const limits = { timeoutMs: 60_000, outputBytes: 700 * MB, inputFile: from, outputFile: to }
+      expect(await docker([], limits)).toMatchObject({ code: 0, stdout: Buffer.alloc(0) })
+      expect((await to.stat()).size).toBe(600 * MB)
+      expect((await to.read(Buffer.alloc(5), 0, 5, 0)).buffer.toString()).toBe('start')
+    } finally {
+      clearInterval(watch)
+      await to.close()
+    }
+    expect(most).toBeLessThan(200 * MB)
+  }, 60_000)
+
+  test('are cut off at the limit', async () => {
+    const { dir, docker } = await copier()
+    const from = join(dir, 'from')
+    await writeFile(from, '')
+    await truncate(from, 8 * MB)
+    const to = await open(join(dir, 'to'), 'wx+')
+    try {
+      await expect(
+        docker([], { timeoutMs: 10_000, outputBytes: MB, inputFile: from, outputFile: to }),
+      ).rejects.toMatchObject({ reason: 'output' })
+      expect((await to.stat()).size).toBeLessThanOrEqual(MB)
+    } finally {
+      await to.close()
+    }
+  })
+
+  test('fail clearly when the file cannot be read', async () => {
+    const { dir, docker } = await copier()
+    await expect(
+      docker([], { timeoutMs: 10_000, outputBytes: MB, inputFile: join(dir, 'gone') }),
+    ).rejects.toThrow('Could not read Docker input')
+  })
 })

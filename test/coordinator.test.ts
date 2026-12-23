@@ -242,6 +242,37 @@ describe('conversation', () => {
     expect(sent).toHaveLength(2)
     expect(sent.every((text) => text.length <= 4000)).toBe(true)
   })
+
+  it('keeps the indentation of code it splits', async () => {
+    const block = 'def step():\n    if True:\n        return 1\n\n\n'
+    const code = block.repeat(120).trim()
+    const { ask, sent } = setup({ owner: () => code })
+    await ask('hello')
+    expect(sent.length).toBeGreaterThan(1)
+    expect(sent.every((text) => text.length <= 4000 && text.startsWith('def step():'))).toBe(true)
+    expect(sent.join('\n\n\n')).toBe(code)
+
+    const indented = 'if True:\n' + '    print(1)\n'.repeat(500).trimEnd()
+    const long = setup({ owner: () => indented })
+    await long.ask('hello')
+    expect(long.sent.join('\n')).toBe(indented)
+  })
+
+  it('shows the main agent and /status every open job, and the latest that ended', async () => {
+    const { ask, turns, sent } = setup({
+      owner: async (message, { call }) => {
+        if (message === 'watch') await call('schedule_job', { name: 'Watch', task: 'Watch it', every: '1h' })
+        if (message === 'once') await call('start_task', { name: 'Once', task: 'Do it once' })
+      },
+    })
+    for (let i = 0; i < 20; i++) await ask('watch')
+    for (let i = 0; i < 10; i++) await ask('once')
+    await ask('what is running')
+    const ids = turns.at(-1)!.context.jobs.map(({ job }: Context) => job)
+    expect(ids).toEqual([...Array(20).keys()].map((i) => 20 - i).concat([30, 29, 28, 27, 26, 25, 24, 23]))
+    await ask('/status')
+    expect(sent.at(-1)).toContain('#1 ')
+  })
 })
 
 describe('tools', () => {
@@ -328,7 +359,7 @@ describe('tools', () => {
           ['schedule_job', { name: 'Rows', task: 'mine coins', every: '1h' }],
           ['change_job', { job: 1, every: '1h' }],
           ['follow_up', { job: 1, request: 'mine coins' }],
-          ['control_job', { job: 1, action: 'stop' }],
+          ['control_job', { jobs: [1], action: 'stop' }],
           ['stay_quiet', {}],
         ] as const)
           await call(name, args).catch((error: Error) => refusals.push(error.message))
@@ -507,7 +538,7 @@ describe('repeating Jobs', () => {
         if (message === 'repeat') return every('1h')!(message, turn)
         receipts.push(
           await turn
-            .call('control_job', { job: 1, action: message.split(' ')[1] })
+            .call('control_job', { jobs: [1], action: message.split(' ')[1] })
             .catch((e: Error) => e.message),
         )
         return ''
@@ -560,7 +591,7 @@ describe('one-time tasks', () => {
     const { ask, count, turns } = setup({
       owner: async (message, turn) => {
         if (message === 'go') return start!(message, turn)
-        await turn.call('control_job', { job: 1, action: 'retry' })
+        await turn.call('control_job', { jobs: [1], action: 'retry' })
         return 'Trying it again'
       },
       worker({ call }) {
@@ -724,7 +755,7 @@ describe('quality of the work', () => {
     const { ask, count, db } = setup({
       owner: async (message, turn) => {
         if (message === 'repeat') return every('1h')!(message, turn)
-        return turn.call('control_job', { job: 1, action: 'run_now' })
+        return turn.call('control_job', { jobs: [1], action: 'run_now' })
       },
     })
     await ask('repeat')
@@ -739,7 +770,7 @@ describe('quality of the work', () => {
     const { ask, advance, sent, count } = setup({
       owner: async (message, turn) => {
         if (message === 'repeat') return every('1h')!(message, turn)
-        await turn.call('control_job', { job: 1, action: 'run_now' })
+        await turn.call('control_job', { jobs: [1], action: 'run_now' })
         return 'Checking'
       },
       worker: ({ call }) => finish(call, quiet),
@@ -1444,4 +1475,190 @@ it('rehearses the demo from a request to a quiet second run', async () => {
   expect(text.indexOf("It's running")).toBeLessThan(text.indexOf('All three sample rows match'))
   expect(text).toContain('Wake 2 for Job #1')
   expect(lines.at(-1)).toBe('Dashes   Stopped #1.')
+})
+
+describe('what a night of real use turned up', () => {
+  it('ends a repeating Job that has reached its end, tells the owner once, and can still be asked about it', async () => {
+    let over = false
+    const { db, ask, advance, sent, count, turns } = setup({
+      owner: async (message, turn) => {
+        if (message === 'watch') return every('1h')!(message, turn)
+        await turn.call('follow_up', { job: 1, request: message })
+        return 'Looking'
+      },
+      worker: ({ call, context }) => finish(call, { ...(context.asked ? result : quiet), over }),
+      review: ({ context }) => (context.ending ? 'The game is over' : 'Checked'),
+    })
+    await ask('watch')
+    over = true
+    await advance(HOUR)
+    expect(sent.at(-1)).toBe('The game is over')
+    expect(turns.at(-1)!.input.prompt).toContain('reached its end')
+    expect(db.job(1)).toMatchObject({ state: 'finished', schedule: null })
+    const runs = count('worker')
+    await advance(5 * HOUR)
+    expect(count('worker')).toBe(runs)
+
+    await ask('who scored most?')
+    expect(count('worker')).toBe(runs + 1)
+    expect(db.job(1)!.state).toBe('finished')
+    await advance(5 * HOUR)
+    expect(count('worker')).toBe(runs + 1)
+  })
+
+  it('accepts that a Job is over without a command to prove it, instead of calling it failing', async () => {
+    let over = false
+    const { db, ask, advance, sent } = setup({
+      owner: every('1h'),
+      worker: async ({ call }) => {
+        await finish(call, { ...quiet, over })
+        return { text: 'Done.', activity: { commands: over ? 0 : 1, failedCommands: 0 } }
+      },
+      review: async ({ call, context }) => (context.ending ? void (await call('stay_quiet', {})) : 'Checked'),
+    })
+    await ask('watch')
+    over = true
+    await advance(HOUR)
+    expect(db.job(1)).toMatchObject({ state: 'finished', failures: 0 })
+    expect(sent.at(-1)).toBe('Checked')
+  })
+
+  it('keeps a Job going when the review says it is not over', async () => {
+    let over = true
+    const { db, ask, advance, count } = setup({
+      owner: every('1h'),
+      worker: ({ call }) => finish(call, { ...result, over }),
+      review: async ({ call, context }) => {
+        if (!context.ending) return 'More to come'
+        over = false
+        await call('send_back', { fix: 'Two chapters are missing' })
+        await call('stay_quiet', {})
+      },
+    })
+    await ask('watch')
+    expect(count('worker')).toBe(2)
+    expect(db.job(1)).toMatchObject({ state: 'active', schedule: { every: 3600 } })
+    await advance(HOUR)
+    expect(count('worker')).toBe(3)
+  })
+
+  it('stops any number of Jobs with one call, and says which it could not', async () => {
+    let receipt = ''
+    const { db, ask } = setup({
+      owner: async (message, { call }) => {
+        if (message === 'set up')
+          for (let n = 1; n <= 25; n++)
+            await call('schedule_job', { name: `Job ${n}`, task: `Watch ${n}`, times: ['08:30'] })
+        else
+          receipt = await call('control_job', { jobs: [...Array(26).keys()].map((n) => n + 1), action: 'stop' })
+        return 'Done'
+      },
+    })
+    await ask('set up')
+    expect(db.jobs("state='active'")).toHaveLength(25)
+    await ask('stop all of them')
+    expect(db.jobs("state='active'")).toHaveLength(0)
+    expect(receipt).toContain('Stopped #25.')
+    expect(receipt).toContain("There's no #26.")
+  })
+
+  it('sends a reminder on time while every worker is busy', async () => {
+    const busy = gate()
+    const { app, say, ask, advance, sent, count, db } = setup(
+      {
+        owner: async (message, turn) => {
+          if (message === 'work') return start!(message, turn)
+          await turn.call('remind', { name: 'Laundry', text: 'Move the laundry', at: '2026-01-05T10:30' })
+          return 'Will do'
+        },
+        async worker({ call }) {
+          await busy.wait
+          return finish(call, result)
+        },
+      },
+      { maxWorkers: 1 },
+    )
+    say('work')
+    await vi.waitFor(() => expect(sent).toEqual(['On it']))
+    say('remind me at 10:30')
+    await vi.waitFor(() => expect(sent).toHaveLength(2))
+    void advance(30 * MINUTE)
+    await vi.waitFor(() => expect(sent.at(-1)).toBe('Move the laundry'))
+    expect(db.job(2)!.state).toBe('finished')
+    busy.release()
+    await app.drain()
+    expect(count('worker')).toBe(1)
+    expect(count('review')).toBe(1)
+  })
+
+  it('repeats a reminder, but does not pile them up overnight', async () => {
+    const { ask, advance, sent, db } = setup(
+      {
+        owner: async (message, { call }) => {
+          if (message === 'water') await call('remind', { name: 'Water', text: 'Drink some water', every: '2h' })
+          else if (message === 'pills') await call('remind', { name: 'Pills', text: 'Take the pill', times: ['23:30'] })
+          else await call('change_job', { job: 1, task: 'Water time' })
+          return 'ok'
+        },
+      },
+      { quietHours: { start: '23:00', end: '07:00' }, at: '2026-01-06T01:00Z' }, // 8 PM in New York
+    )
+    await ask('water')
+    await ask('pills')
+    expect(sent).toEqual(['ok', 'ok'])
+    await advance(2 * HOUR)
+    expect(sent.slice(2)).toEqual(['Drink some water'])
+    await ask('call it water time')
+    for (let hour = 0; hour < 8; hour++) await advance(HOUR) // Until 6 AM
+    expect(sent.slice(4)).toEqual(['Take the pill'])
+    await advance(HOUR)
+    await advance(MINUTE)
+    expect(sent.slice(5)).toEqual(['Water time'])
+    expect(db.job(1)!.state).toBe('active')
+  })
+
+  it('needs one time for a reminder, and does not treat one as work', async () => {
+    const refusals: string[] = []
+    const { ask } = setup({
+      owner: async (_, { call }) => {
+        const attempt = (name: string, args: unknown) =>
+          call(name, args).catch((error: Error) => refusals.push(error.message))
+        await attempt('remind', { name: 'Tea', text: 'Tea' })
+        await attempt('remind', { name: 'Tea', text: 'Tea', every: '1h', at: '2026-01-05T17:00' })
+        await attempt('remind', { name: 'Tea', text: 'Tea', every: '1h' })
+        await attempt('follow_up', { job: 1, request: 'More tea' })
+        await attempt('change_job', { job: 1, tools: ['browser'] })
+        return 'ok'
+      },
+    })
+    await ask('tea')
+    expect(refusals).toEqual([
+      'Give at for a single reminder, or every or times for one that repeats.',
+      'Give at for a single reminder, or every or times for one that repeats.',
+      'Job 1 is a reminder. Use start_task for work.',
+      'A reminder is only a text, so it has no tools.',
+    ])
+  })
+
+  it.each([
+    ['split', 3999, '😀'],
+    ['split', 3995, '👨‍👩‍👧‍👦'],
+    ['shortened', 11_998, '😀'],
+  ])('keeps an emoji whole where a long text is %s', async (_, before, emoji) => {
+    const { ask, sent } = setup({ owner: () => 'a'.repeat(before) + emoji + 'b'.repeat(5000) })
+    await ask('go')
+    const all = sent.join('')
+    expect(sent.every((text) => text.length <= 4000 && text.isWellFormed())).toBe(true)
+    expect(all.replace(/[ab…]/g, '')).toBe(before > 11_000 ? '' : emoji)
+    if (before < 11_000) expect(sent.some((text) => text.includes(emoji))).toBe(true)
+  })
+
+  it('leaves quiet hours to Dashes, and asks for the owner in their own words when moving on', async () => {
+    const { ask, advance, turns } = setup({ owner: every('1h') }, { maxMainTurns: 1 })
+    await ask('watch')
+    await advance(HOUR)
+    const prompts = (kind: string) => turns.filter((turn) => turn.kind === kind).map(({ input }) => input.prompt)
+    expect(prompts('review')[0]).toContain('not what time it is')
+    expect(prompts('summary')[0]).toContain('Quote the owner')
+  })
 })

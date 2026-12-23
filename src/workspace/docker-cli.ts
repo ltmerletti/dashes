@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process'
+import { createReadStream } from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
 
 export interface DockerResult {
   code: number
@@ -11,6 +13,10 @@ export interface DockerLimits {
   outputBytes: number
   signal?: AbortSignal
   input?: Buffer
+  /** A file to send as the input, for one too big to hold in memory. */
+  inputFile?: string
+  /** Takes the output instead of `stdout`, as it arrives. The caller closes it. */
+  outputFile?: FileHandle
 }
 
 export type DockerRequest = (args: readonly string[], limits: DockerLimits) => Promise<DockerResult>
@@ -48,16 +54,23 @@ export function dockerCli(binary: string, socket: string, config: string): Docke
         limits.timeoutMs,
       )
       limits.signal?.addEventListener('abort', abort, { once: true })
-      const collect = (buffers: Buffer[]) => (chunk: Buffer) => {
-        if (interruption) return
+      const fits = (chunk: Buffer) => {
+        if (interruption) return false
         size += chunk.length
-        if (size > limits.outputBytes) {
-          interrupt('Docker operation exceeded its output limit', 'output')
-          return
-        }
-        buffers.push(chunk)
+        if (size > limits.outputBytes) interrupt('Docker operation exceeded its output limit', 'output')
+        return !interruption
       }
-      child.stdout.on('data', collect(stdout))
+      const collect = (buffers: Buffer[]) => (chunk: Buffer) => {
+        if (fits(chunk)) buffers.push(chunk)
+      }
+      // Reads no faster than the disk takes it.
+      const save = async (file: FileHandle) => {
+        for await (const chunk of child.stdout) if (fits(chunk)) await file.writeFile(chunk)
+      }
+      let saved: Promise<void> | undefined
+      if (limits.outputFile)
+        saved = save(limits.outputFile).catch(() => interrupt('Could not save Docker output', 'error'))
+      else child.stdout.on('data', collect(stdout))
       child.stderr.on('data', collect(stderr))
       child.stdin.on('error', (error: NodeJS.ErrnoException) => {
         if (error.code !== 'EPIPE') interrupt('Could not write Docker input', 'error')
@@ -65,7 +78,8 @@ export function dockerCli(binary: string, socket: string, config: string): Docke
       child.on('error', (error) => {
         interruption ??= error
       })
-      child.on('close', (code) => {
+      child.on('close', async (code) => {
+        await saved
         clearTimeout(timer)
         limits.signal?.removeEventListener('abort', abort)
         if (interruption || code === null) {
@@ -74,6 +88,11 @@ export function dockerCli(binary: string, socket: string, config: string): Docke
           resolve({ code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) })
         }
       })
-      child.stdin.end(limits.input)
+      if (limits.inputFile) {
+        const source = createReadStream(limits.inputFile)
+        source.on('error', () => interrupt('Could not read Docker input', 'error'))
+        child.stdin.on('close', () => source.destroy())
+        source.pipe(child.stdin)
+      } else child.stdin.end(limits.input)
     })
 }

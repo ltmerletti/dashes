@@ -32,8 +32,6 @@ export interface SandboxOptions {
   workspace: Pick<DockerWorkspace, 'open'>
   /** For Jobs that have the browser tool. Shares its saved files with `workspace`. */
   browserWorkspace: Pick<DockerWorkspace, 'open'>
-  /** Bigger, for an agent whose helpers share it. */
-  leadWorkspace: Pick<DockerWorkspace, 'open'>
 }
 
 /** A worker run that is certainly over, because its sandbox is gone. Retrying it is safe. */
@@ -118,8 +116,8 @@ export class SandboxRuntime implements AgentRuntime {
   private async runWorker(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult> {
     const { home, slots, helperSlots, workerTools, leadTools } = this.options
     const leads = !!input.lead && helperSlots.length > 0
-    const { workspace: plain, browserWorkspace, leadWorkspace } = this.options
-    const workspace = input.tools?.includes('browser') ? browserWorkspace : leads ? leadWorkspace : plain
+    const { workspace: plain, browserWorkspace } = this.options
+    const workspace = input.tools?.includes('browser') ? browserWorkspace : plain
     const jobId = input.jobId
     if (!jobId) throw new Error('A worker needs a Job')
     const slot = slots.find((candidate) => ![...this.leases.values()].includes(candidate))

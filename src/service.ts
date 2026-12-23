@@ -8,6 +8,11 @@ import { Store } from './store.js'
 import { T3Detach, T3Runtime } from './t3/index.js'
 import { DockerWorkspace } from './workspace/docker-workspace.js'
 
+/** Per run. Installing the packages of a few large repositories takes several gigabytes. */
+const DOWNLOAD_BYTES = 10 * 1024 ** 3
+/** A Job's files are held in its container's memory, so they can take up to half of it. */
+const disk = (memoryMb: number) => Math.min(2048, Math.floor(memoryMb / 2))
+
 /** One page can open a hundred connections and load tens of megabytes. */
 export const browserLimits = {
   cpus: 2,
@@ -17,7 +22,7 @@ export const browserLimits = {
   egress: {
     requestTimeoutMs: 300_000,
     maxConnections: 200,
-    maxTotalBytes: 1024 ** 3,
+    maxTotalBytes: DOWNLOAD_BYTES,
     proxyMemoryMb: 256,
     proxyPidsLimit: 256,
   },
@@ -64,29 +69,29 @@ export function createService(
     // A little longer than the turn, so there is time to save the files of a run that hits the limit.
     runSeconds: sandbox.minutes * 60 + 300,
     requestLimit: 10_000,
+    // The same for both, because a Job that is given the browser keeps its files.
+    checkpointMaxBytes: 3 * 1024 ** 3,
     timezone: config.timezone,
   }
+  // Setups from before workers had room for a repository have 512 here.
+  const memoryMb = Math.max(sandbox.memoryMb, 2048)
   const workspace = new DockerWorkspace({
     ...shared,
     image: sandbox.image,
-    memoryMb: sandbox.memoryMb,
-    egress: { requestTimeoutMs: 300_000, maxTotalBytes: 1024 ** 3 },
+    memoryMb,
+    workspaceSizeMb: disk(memoryMb),
+    cpus: 2,
+    pidsLimit: 1024,
+    openFiles: 8192,
+    tmpSizeMb: 512,
+    egress: { requestTimeoutMs: 300_000, maxTotalBytes: DOWNLOAD_BYTES },
   })
   const browserWorkspace = new DockerWorkspace({
     ...shared,
     image: sandbox.browserImage,
     memoryMb: sandbox.browserMemoryMb,
+    workspaceSizeMb: disk(sandbox.browserMemoryMb),
     ...browserLimits,
-  })
-  const leadWorkspace = new DockerWorkspace({
-    ...shared,
-    image: sandbox.image,
-    memoryMb: 2048,
-    cpus: 2,
-    pidsLimit: 1024,
-    workspaceSizeMb: 512,
-    tmpSizeMb: 512,
-    egress: { requestTimeoutMs: 300_000, maxTotalBytes: 1024 ** 3 },
   })
   // Each needs the other: T3 asks which project a Job's run was given, and the sandbox starts T3 turns.
   const t3 = t3Runtime(config, token, (jobId) => runtime.projectForJob(jobId))
@@ -100,7 +105,6 @@ export function createService(
     leadTools,
     workspace,
     browserWorkspace,
-    leadWorkspace,
   })
   const app = new Coordinator(store, runtime, channel, {
     maxWorkers: config.workerProjects.length,

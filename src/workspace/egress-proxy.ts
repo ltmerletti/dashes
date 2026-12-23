@@ -5,7 +5,7 @@ export const egressOptionsSchema = z.strictObject({
   maxConnections: z.number().int().min(1).max(256).default(32),
   connectTimeoutMs: z.number().int().min(500).max(30_000).default(10_000),
   requestTimeoutMs: z.number().int().min(500).max(300_000).default(60_000),
-  maxTotalBytes: z.number().int().min(1024).max(2 * 1024 * 1024 * 1024).default(100 * 1024 * 1024),
+  maxTotalBytes: z.number().int().min(1024).max(64 * 1024 ** 3).default(100 * 1024 * 1024),
   proxyMemoryMb: z.number().int().min(32).max(512).default(128),
   proxyPidsLimit: z.number().int().min(16).max(256).default(64),
   outboundNetwork: z
