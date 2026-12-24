@@ -19,6 +19,8 @@ export interface Job {
   failures: number
   retry_at: number | null
   tools: WorkerTool[]
+  /** Sites where it may use the login of the owner. */
+  logins: string[]
   /** What a review said to fix in the next run. */
   fix: string | null
   /** The latest things reviews said to fix, for every later run. */
@@ -150,6 +152,8 @@ const migrations = [
   UPDATE jobs SET wanted=1 WHERE schedule IS NULL;
   ALTER TABLE turns ADD COLUMN list_price INTEGER NOT NULL DEFAULT 0;
   CREATE INDEX spent ON turns(finished) WHERE cost IS NOT NULL;`,
+  `ALTER TABLE jobs ADD COLUMN logins TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE turns ADD COLUMN message TEXT;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */
@@ -161,6 +165,7 @@ export class Store {
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
       PRAGMA busy_timeout = 3000;
+      PRAGMA secure_delete = ON;
     `)
     this.atomic(() => {
       const { user_version } = this.one<{ user_version: number }>('PRAGMA user_version')!
@@ -209,21 +214,23 @@ export class Store {
       ...job,
       schedule: job.schedule && JSON.parse(String(job.schedule)),
       tools: JSON.parse(String(job.tools)),
+      logins: JSON.parse(String(job.logins)),
       corrections: JSON.parse(String(job.corrections)),
     }))
   }
   job(id: number): Job | undefined {
     return this.jobs('id=?', id)[0]
   }
-  queue(kind: Turn['kind'], body: string, link: { job?: Job; replyTo?: string; report?: number } = {}) {
+  queue(kind: Turn['kind'], body: string, link: { job?: Job; replyTo?: string; report?: number; message?: string } = {}) {
     const { lastInsertRowid } = this.exec(
-      'INSERT INTO turns(kind,body,job,revision,reply_to,report) VALUES (?,?,?,?,?,?)',
+      'INSERT INTO turns(kind,body,job,revision,reply_to,report,message) VALUES (?,?,?,?,?,?,?)',
       kind,
       body,
       link.job?.id ?? null,
       link.job?.revision ?? null,
       link.replyTo ?? null,
       link.report ?? null,
+      link.message ?? null,
     )
     return Number(lastInsertRowid)
   }
@@ -239,6 +246,36 @@ export class Store {
         Buffer.from(data, 'base64'),
         now,
       )
+  }
+  /**
+   * Replaces a secret in the latest things the owner wrote and in what the main agent made of them in a turn.
+   * Returns the channel's names for the messages it was in.
+   */
+  forget(turn: number, secret: string, label: string): string[] {
+    const found = this.atomic(() => {
+      const messages = this.rows<{ id: number; message: string | null }>(
+        "SELECT id,message FROM turns WHERE kind='owner' AND id>?-50 AND instr(body,?)>0",
+        turn,
+        secret,
+      )
+      for (const { id } of messages)
+        this.exec('UPDATE turns SET body=replace(body,?,?),input=NULL WHERE id=?', secret, label, id)
+      this.exec(
+        `UPDATE turns SET body=replace(body,?,?) WHERE status='queued' AND job IN (SELECT job FROM asks WHERE turn=?)`,
+        secret,
+        label,
+        turn,
+      )
+      const jobs = 'WHERE id IN (SELECT job FROM asks WHERE turn=?)'
+      for (const column of ['name', 'objective', 'asked'])
+        this.exec(`UPDATE jobs SET ${column}=replace(${column},?,?) ${jobs}`, secret, label, turn)
+      const inJson = JSON.stringify(secret).slice(1, -1)
+      this.exec('UPDATE actions SET call=replace(call,?,?) WHERE turn=?', inJson, label, turn)
+      return messages.flatMap(({ message }) => message ?? [])
+    })
+    // The old pages are also in the write-ahead log.
+    this.rows('PRAGMA wal_checkpoint(TRUNCATE)')
+    return found
   }
   picture(id: number): Picture | undefined {
     const row = this.one<{ type: string; data: Uint8Array }>(

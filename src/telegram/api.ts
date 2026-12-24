@@ -320,6 +320,12 @@ export class BotApiClient {
     }
   }
 
+  /** Works on the owner's messages too, for two days after they were sent. */
+  async deleteMessage(chatId: string, messageId: string, signal: AbortSignal): Promise<void> {
+    const params = { chat_id: chatId, message_id: Number(messageId) }
+    await this.callReadMethod('deleteMessage', params, z.literal(true), signal)
+  }
+
   async sendMessage(
     params: { chatId: string; text: string; picture?: Picture },
     signal: AbortSignal,

@@ -137,17 +137,20 @@ function harness(inner: AgentStarter['run'], files: Record<string, string> = {})
     image: string
     checkpoint: ReturnType<typeof vi.fn>
     cancel: ReturnType<typeof vi.fn>
+    answer?: (line: string) => Promise<string>
   }> = []
   const sandbox = (image: string): SandboxOptions['workspace'] => ({
     async open(job) {
       const aborter = new AbortController()
       const checkpoint = vi.fn(async () => aborter.abort())
       const cancel = vi.fn(async () => aborter.abort())
-      runs.push({ job, image, checkpoint, cancel })
+      const opened: (typeof runs)[number] = { job, image, checkpoint, cancel }
+      runs.push(opened)
       return {
         signal: aborter.signal,
         checkpoint,
         cancel,
+        serveLogins: (answer) => (opened.answer = answer),
         execute: async (op) => {
           if (op.op === 'put') files[op.path] = op.content
           if (op.op === 'look') {
@@ -174,6 +177,7 @@ function harness(inner: AgentStarter['run'], files: Record<string, string> = {})
       helperSlots: [{ projectId: 'ph', folder: slotH }],
       workspace: sandbox('plain'),
       browserWorkspace: sandbox('browser'),
+      logins: { answer: (...asked) => JSON.stringify(asked) },
     },
   )
   return { runtime, runs }
@@ -376,6 +380,20 @@ test('only a Job with the browser tool gets the browser sandbox', async () => {
     ['job-1', 'plain'],
     ['job-2', 'browser'],
   ])
+})
+
+test('only a run that was given logins can ask for them, and gets answers for its own Job', async () => {
+  const { runtime, runs } = harness(async (input) => {
+    attach(input.jobId === '1' ? slotA : slotB, `t-${input.jobId}`)
+    return { threadId: `t-${input.jobId}`, runId: 'r', text: '' }
+  })
+  const logins = { sites: ['example.com'], askedAt: 5 }
+  await Promise.all([
+    runtime.run({ ...turn('1'), tools: ['browser'], logins }, never, async () => ''),
+    runtime.run({ ...turn('2'), tools: ['browser'] }, never, async () => ''),
+  ])
+  expect(runs.map(({ answer }) => !!answer)).toEqual([true, false])
+  expect(JSON.parse(await runs[0].answer!('line'))).toEqual(['1', logins, 'line'])
 })
 
 test('a run that fails or was entered by another thread leaves nothing open', async () => {

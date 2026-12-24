@@ -22,6 +22,8 @@ RUN chmod 644 /etc/apt/keyrings/google.asc \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 worker \
     && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /workspace --shell /bin/sh worker \
+    && groupadd --gid 1001 login \
+    && useradd --uid 1001 --gid 1001 --no-create-home --home-dir /login --shell /usr/sbin/nologin login \
     && mkdir -p /workspace \
     && chown 1000:1000 /workspace
 
@@ -29,7 +31,7 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 COPY --from=node /opt/browser/node_modules /opt/browser/node_modules
 COPY --from=node /opt/mcp/node_modules /opt/mcp/node_modules
-COPY browser/browse.js browser/open.js browser/package.json /opt/browser/
+COPY browser/*.js browser/package.json /opt/browser/
 COPY mcp/mcp.js /opt/mcp/
 RUN chmod 755 /opt/mcp/mcp.js \
     && ln -s /opt/browser/browse.js /usr/local/bin/browse \

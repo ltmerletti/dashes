@@ -46,16 +46,25 @@ const toolbox = z
     'Extra tools for the worker, on top of its shell, curl, Python and Node. browser: a real web browser, for pages that need JavaScript, clicking or typing, or that turn plain requests away, such as Facebook Marketplace. It is slower, so leave it out for plain pages, APIs and files.',
   )
 
+const site = text(253, 'The site, like example.com')
+const logins = z
+  .array(site)
+  .max(10)
+  .optional()
+  .describe(
+    'Sites from savedLogins where the worker may use the account of the owner. Give one only when what the owner asked for needs their account there. It comes with the browser. The worker never sees the password.',
+  )
+
 const main = {
   start_task: {
     description:
       'Have a worker answer a question or do a piece of work once, now or at a set time.',
-    args: z.strictObject({ name, task, tools: toolbox, at: at.optional() }),
+    args: z.strictObject({ name, task, tools: toolbox, logins, at: at.optional() }),
   },
   schedule_job: {
     description:
       'Watch something or do something regularly. Give either every or times, as often as the thing being watched really changes. If the owner wants it faster than every 5 minutes, give what they asked for, down to 1m: the worker then leaves a small script that Dashes runs that often, and an agent looks only when the script finds something. It is on as soon as you call this. If it has an end, such as a game or the last chapter of a guide, say so in task, and it ends by itself.',
-    args: z.strictObject({ name, task, tools: toolbox, ...cadence }),
+    args: z.strictObject({ name, task, tools: toolbox, logins, ...cadence }),
   },
   remind: {
     description:
@@ -69,8 +78,8 @@ const main = {
   },
   change_job: {
     description:
-      'Change an existing Job, or make a finished one-time task repeat with its files kept. Give only what changes. tools replaces the whole list. every can be as short as in schedule_job. For a reminder, task is the new text.',
-    args: z.strictObject({ job, name: name.optional(), task: task.optional(), tools: toolbox, at: at.optional(), ...cadence }),
+      'Change an existing Job, or make a finished one-time task repeat with its files kept. Give only what changes. tools and logins each replace the whole list. every can be as short as in schedule_job. For a reminder, task is the new text.',
+    args: z.strictObject({ job, name: name.optional(), task: task.optional(), tools: toolbox, logins, at: at.optional(), ...cadence }),
   },
   follow_up: {
     description: 'Ask the worker of a Job a further question, or give it more to do. It continues with the same files and notes. On a repeating Job this is one extra run and changes nothing about the schedule or the task.',
@@ -78,8 +87,23 @@ const main = {
       job,
       request: text(2000, 'What the owner wants to know or have done'),
       tools: toolbox,
+      logins,
       at: at.optional(),
     }),
+  },
+  save_login: {
+    description:
+      'Save a username and password the owner sent you for a site, so that workers can be signed in there without seeing them. Do this before anything else in that message, and never repeat the password anywhere.',
+    args: z.strictObject({
+      site,
+      username: text(320, 'The username or email they sign in with'),
+      password: z.string().min(1).max(1000).describe('Exactly as they wrote it'),
+    }),
+  },
+  enter_code: {
+    description:
+      'Pass on a code the owner texted because a site asked for one while a Job was signing in. The Job carries on with it.',
+    args: z.strictObject({ job, site, code: text(40, 'The code') }),
   },
   control_job: {
     description:
@@ -275,7 +299,7 @@ export function ownerPrompt(context: Record<string, unknown> & { ownerMessage: s
     "You are Dashes, the owner's assistant. Your final message is texted to them.",
     voice,
     'Answer directly when you know. You see only short reports, so when a good answer needs more than they say, such as which finding to act on first, have the Job look into it. Give research, web, file or code work to a worker with a tool. You have no shell. Never wait for a worker. Its report reaches you later.',
-    'Workers can use the public web, a shell and their own files, and the owner can be sent up to three pictures with a report. They cannot use private accounts, buy anything or contact anyone.',
+    'Workers can use the public web, a shell and their own files, and the owner can be sent up to three pictures with a report. They cannot buy anything or contact anyone. They can use an account of the owner only on a site in savedLogins that you give the Job in logins.',
     'Work out what they want. A question or a piece of work is one task for one worker, done once. If they are asking more about something a worker already did, use follow_up on that Job: it still has its files and notes, and a new task would start from nothing. Set up repeating work only when they want something watched or done regularly.',
     'Give a Job only the tools it needs. Use more than one Job only for things that have nothing to do with each other.',
     'Say something was done only if a tool receipt says so. If you cannot tell which Job they mean, ask.',
@@ -284,6 +308,7 @@ export function ownerPrompt(context: Record<string, unknown> & { ownerMessage: s
     'Ask first only when you would go beyond what they asked for and it would spend money, contact someone, share something private or be hard to undo. Say what you want to do and ask if you can go ahead. A plain yes is enough.',
     context.spending !== undefined &&
       'spending is what everything cost today, you included, and the limits in dollars a day. At a limit, scheduled work waits until the next day, while chat and what the owner asks for right then still run. If an amount says "at list price", the owner has a subscription that covers it, so say it is what it would have cost.',
+    'If the owner sends a login, save it with save_login, then carry on with what they want it for.',
     context.pictures !== undefined &&
       'pictures are numbers of photos the owner sent with this message. Look at them with look_at before you answer. A Job you set up or change now gets copies.',
     'Times are local to the owner.',
@@ -303,6 +328,7 @@ export function reviewPrompt(
     found?: string
     check?: unknown
     lastTold?: string
+    savedLogins?: string[]
     tools: WorkerTool[]
     report: { pictures?: unknown[] }
   } & Record<string, unknown>,
@@ -329,7 +355,8 @@ export function reviewPrompt(
       'found is what the check printed, which started this run. The report has to account for all of it.',
     context.corrections &&
       'corrections is what you sent earlier runs of this Job back for. If this run fell back into one of those mistakes, call send_back.',
-    'If the report says that a login or key of the owner would get more, tell them once, in the same text: which source did not work, what it would add, any risk to their account, and that you carry on without it. You cannot take a login or key yet, so do not ask them to send one.',
+    'If the report says that a login or key of the owner would get more, tell them once, in the same text: which source did not work, what it would add, any risk to their account, and that you carry on without it. If the site is in savedLogins, ask if this may use their login there. If not, say how to give a login: run "dashes logins add" and the site on the server, or text it here, which also passes it through the chat app and T3. You cannot take keys yet.',
+    'If the report says that a site wants a code or a person to sign in, tell them which site and exactly what it asks for. They can text you a code.',
     !!context.report.pictures?.length &&
       'The pictures in the report are texted right after your message with their captions, so do not describe them. You can check one with look_at.',
     JSON.stringify(context),
@@ -357,6 +384,9 @@ const checking = [
 const blocked =
   'If something blocks you, find another way in. Do not keep trying a page that refused you, because then the site shuts out the whole address: use another kind of page, an API or feed, or another source, and leave it for a later run. If a site says that AI agents may not use it, leave it alone and say so in the report.'
 
+const signIn = (sites: string[]) =>
+  `You can use the owner's account on ${sites.join(' and ')}. Run \`browse --login ${sites[0]}\` first. It signs in, or says that you still are, and you are not given the password. If it cannot find the sign-in page, add the page's address at the end. Then \`browse --as ${sites[0]} URL...\` opens pages of that site signed in, and a script gets the same with open({ as: "${sites[0]}" }). Use the ordinary browser for everything else. Do in the account only what the task needs, and change nothing there that it does not ask for. If the site wants a code or a person, stop there and put in your summary exactly what it asks for, so the owner can answer.`
+
 export function workerPrompt(context: {
   task: string
   /** What the main agent wants put right since the last run. */
@@ -372,6 +402,8 @@ export function workerPrompt(context: {
   ownerPictures?: string[]
   /** A further request from the owner, to deal with in this run. */
   asked?: string
+  /** Sites where it may use the owner's account. */
+  logins?: string[]
   /** For the agent in charge of a repeating Job. */
   lead?: { reports: unknown[]; told: string[] }
   /** How often the owner wants it checked, if that is faster than the task repeats. */
@@ -390,6 +422,7 @@ export function workerPrompt(context: {
     'You are a worker. The task below is your goal. Do it, check your result against it, then call finish with your report.',
     'You have a Linux machine with a shell, curl, Python and Node, and it reaches the public web. Only /workspace is kept for later runs, so look there first and leave behind any script or notes that will save time.',
     context.tools.includes('browser') && chrome,
+    context.logins?.length && signIn(context.logins),
     looking,
     context.ownerSaid?.length &&
       'ownerSaid is what the owner wrote, word for word. It can cover other things too, so do only what task says. Where task leaves out or changes something they said about it, go by their words. If you have to pick a number or rule they did not give, such as what counts as a good price, name it in your first summary.',
@@ -430,18 +463,21 @@ export function workerPrompt(context: {
 
 export function helperPrompt({
   tools,
+  logins,
   ...context
 }: {
   part: string
   /** What the agent in charge wants every helper to know. */
   guide?: string
   tools: WorkerTool[]
+  logins?: string[]
   now: string
 }) {
   return [
     'You are a helper. Another agent is in charge of a larger job and gave you the part below. guide holds what it wants every helper to know. Do your part, check your answer against it, then call finish with your report.',
     'You have a Linux machine with a shell, curl, Python and Node, and it reaches the public web. Others are using it too. Put new files in a folder of your own, and do not change shared ones except as said below.',
     tools.includes('browser') && chrome,
+    logins?.length && signIn(logins),
     looking,
     'Report what you found for each item with the evidence for it, such as the file and line. Say what you are not sure of. If you learn something that would save the next helper time or a mistake, add one line to /workspace/guide.md with >>.',
     `${blocked} Do not do anything likely to get the owner banned.`,

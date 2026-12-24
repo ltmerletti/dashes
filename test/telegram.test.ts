@@ -584,6 +584,28 @@ describe('TelegramChannel.send', () => {
   })
 })
 
+describe('TelegramChannel.remove', () => {
+  it('deletes a message of the owner, and fails if Telegram will not', async () => {
+    const asked: unknown[] = []
+    let ok = true
+    const channel = new TelegramChannel({
+      token: TEST_TOKEN,
+      chatId: TEST_CHAT_ID,
+      userId: TEST_USER_ID,
+      fetch: async (input, init) => {
+        asked.push([String(input).split('/').at(-1), JSON.parse(String(init!.body))])
+        return ok
+          ? jsonResponse({ ok: true, result: true })
+          : jsonResponse({ ok: false, error_code: 400, description: "message can't be deleted" }, { status: 400 })
+      },
+    })
+    await channel.remove('70', new AbortController().signal)
+    expect(asked).toEqual([['deleteMessage', { chat_id: TEST_CHAT_ID, message_id: 70 }]])
+    ok = false
+    await expect(channel.remove('70', new AbortController().signal)).rejects.toThrow(TelegramApiError)
+  })
+})
+
 describe('pairTelegram', () => {
   it('shows a deep link with opaque nonce, ignores non-matching updates, confirms locally, and returns next offset', async () => {
     const shownLinks: string[] = []

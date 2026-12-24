@@ -28,6 +28,8 @@ export interface Channel {
   receive(offset: number, accept: (event: Inbound) => Promise<void>, signal: AbortSignal): Promise<void>
   /** With a picture, the text is its caption. */
   send(text: string, signal: AbortSignal, picture?: Picture): Promise<{ messageId: string }>
+  /** Deletes a message of the owner, if the channel can. */
+  remove?(messageId: string, signal: AbortSignal): Promise<void>
 }
 
 /** A tool Dashes gives the agent. The set for each role is fixed when the service starts. */
@@ -48,6 +50,12 @@ export type ToolHandler = (name: string, args: unknown) => Promise<string | Pict
 /** Extras a Job can be given on top of a shell. */
 export type WorkerTool = 'browser'
 
+/** The sites a run may sign in to, and when the owner last asked for something from that Job. */
+export interface LoginGrant {
+  sites: string[]
+  askedAt: number
+}
+
 export interface TurnInput {
   role: 'main' | 'worker'
   requestId: string
@@ -56,6 +64,8 @@ export interface TurnInput {
   jobId?: string
   /** For a worker. */
   tools?: WorkerTool[]
+  /** For a worker that may use an account of the owner. */
+  logins?: LoginGrant
   /** For a worker that is in charge of a repeating Job and has helpers. */
   lead?: boolean
   /** Put into a worker's files before it starts. Paths are inside its workspace. */
