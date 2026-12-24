@@ -211,7 +211,7 @@ const worker = {
           .max(3)
           .optional()
           .describe(
-            'Files the owner asked for or needs, such as a PDF, a spreadsheet or a script. They get the file itself, after the summary. Not your notes. Open each one first and check that it is right.',
+            'Files that are what the owner asked for, such as a PDF, a spreadsheet or a script. They get the file itself, after the summary. Leave out your notes and raw data unless they asked for them. Open each one first and check that it is right.',
           ),
         handoff: text(4000, 'Notes for your next run').optional(),
         needs: z
