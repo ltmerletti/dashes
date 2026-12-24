@@ -35,6 +35,8 @@ export interface Job {
   check_every: number | null
   /** What a check printed, until an agent run has dealt with it. */
   found: string | null
+  /** 1 while it owes the owner a run they asked for right then. Such a run does not wait for a spending limit. */
+  wanted: number
 }
 export interface Turn {
   id: number
@@ -144,6 +146,10 @@ const migrations = [
   ALTER TABLE jobs ADD COLUMN check_every INTEGER;
   ALTER TABLE jobs ADD COLUMN found TEXT;
   ALTER TABLE turns ADD COLUMN found TEXT;`,
+  `ALTER TABLE jobs ADD COLUMN wanted INTEGER NOT NULL DEFAULT 0;
+  UPDATE jobs SET wanted=1 WHERE schedule IS NULL;
+  ALTER TABLE turns ADD COLUMN list_price INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX spent ON turns(finished) WHERE cost IS NOT NULL;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */

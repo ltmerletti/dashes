@@ -45,13 +45,14 @@ export interface SetupChoices {
   timezone: string
   /** Null for none. Left out, it stays as it was. */
   quietHours?: Settings['quietHours']
+  spendingLimits?: Settings['spendingLimits']
   workers?: number
   /** Called once the launcher and the folder for Pi's sessions exist. Returns the T3 provider entry that uses them, and a model. */
   chooseProvider(
     launcher: string,
     sessions: string,
     list: () => Promise<AgentProvider[]>,
-  ): Promise<{ provider: string; model: string }>
+  ): Promise<{ provider: string; model: string; requestLimits?: Settings['requestLimits'] }>
 }
 
 /** Creates the launcher, the T3 projects and the configuration. Running it again keeps edited settings. */
@@ -86,12 +87,13 @@ export async function configure(home: string, choices: SetupChoices, signal?: Ab
     workerProjects,
     spareProject,
     helperProjects,
-    ...chosen,
     agent: choices.agent,
     agentBinary: choices.agentBinary,
     timezone: choices.timezone,
-    ...(before && { quietHours: before.quietHours }),
+    ...(before && { quietHours: before.quietHours, requestLimits: before.requestLimits }),
+    spendingLimits: choices.spendingLimits ?? before?.spendingLimits,
     ...(choices.quietHours !== undefined && { quietHours: choices.quietHours }),
+    ...chosen,
     sandbox: { ...before?.sandbox, ...sandbox },
   })
   replacePrivate(home, 'config.json', JSON.stringify(config, null, 2) + '\n')

@@ -50,7 +50,7 @@ Seen live on the night of 23 December 2026, with the same hourly Jobs given to t
 - With the review's correction saved in the Job, the next run got it right 8 times out of 8 even with the bad rule back in its notes. Without it, once out of 8.
 - Qwen decided that only magnitude 4 and up counts as felt, and missed all 5 earthquakes. Its own review approved that rule every time, even with the rule written out in the report. Given the same report, Hy4.1 sent it back. The model that reviews matters more than the prompt.
 - Qwen's simple lookups held up: security fixes, a free game, store stock, drivers and papers matched their sources. It also got a time zone wrong, miscounted a team's record, and promised links it did not send.
-- Hy4.1 used about $0.39 at list price, tests included. An ordinary check cost between $0.001 and $0.015. On a subscription OpenCode counts $0, so Dashes shows $0 too.
+- Hy4.1 used about $0.39 at list price, tests included. An ordinary check cost between $0.001 and $0.015. On a subscription OpenCode counts $0, and Dashes showed $0 too at the time.
 - News found during quiet hours was held. Dashes was off from 3:00 to 9:24, and sent it when it came back.
 
 Not yet tried live: eBay with the new browser, pictures with Pi, Telegram's real servers, `setup` with a person approving in the browser, signing in from another machine by pasting the address back, a week of unattended use, and T3 and Pi on Linux. The test suite passes on Linux, including the Docker tests but not the Pi ones. The [acceptance checklist](../FEATURES.md) stays unticked until each whole scenario passes.

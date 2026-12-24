@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { health, type HealthOptions } from './health.js'
+import { health, lastBeat, type HealthOptions } from './health.js'
 import { runCommand } from './commands.js'
 import { restartService, type Report, type ServiceOptions } from './service.js'
 
@@ -11,6 +12,8 @@ const DEFAULT_BROWSER = 'dashes-browser:dev'
 
 export interface UpdateOptions extends HealthOptions, ServiceOptions {
   root?: string
+  /** How long a restarted service gets to come up. */
+  startMs?: number
 }
 
 function lastLine(text: string) {
@@ -60,6 +63,17 @@ async function build(root: string, nodePath: string) {
   }
   if (hadDist) rmSync(backup, { recursive: true, force: true })
   return true
+}
+
+async function started(home: string, since: number, patience: number) {
+  for (const end = Date.now() + patience; ; await sleep(500)) {
+    try {
+      if ((lastBeat(home) ?? 0) >= since) return true
+    } catch {
+      // The database is not there yet, or busy.
+    }
+    if (Date.now() >= end) return false
+  }
 }
 
 /** Pulls, installs, builds and restarts Dashes, or puts the old commit back. */
@@ -125,20 +139,25 @@ export async function update(home: string, options: UpdateOptions = {}): Promise
 
   lines.push(`Updated from ${short(oldCommit)} to ${short(newCommit)}.`)
   if (sandboxChanged) lines.push('Rebuilt the Docker images.')
+  const before = Date.now()
   const restarted = await restartService(home, options)
   let ok = true
   if (restarted.installed) {
-    if (restarted.ok) lines.push('Restarted the Dashes service.')
-    else {
+    if (restarted.ok) {
+      const up = await started(home, before, options.startMs ?? 90_000)
+      ok = up
+      lines.push(up ? 'Restarted the Dashes service.' : 'Restarted the Dashes service, but it has not come up yet.')
+    } else {
       ok = false
       lines.push(`Could not restart the service.${restarted.detail ? ` ${restarted.detail}` : ''}`)
     }
   } else {
     lines.push('The service is not installed, so it was not restarted.')
   }
-  const checked = await health(home, options)
-  lines.push(...checked.lines)
-  return { ok: ok && checked.ok, lines }
+  // This process still runs the old code, so the new one does the checking.
+  const checked = await runCommand(nodePath, [join(root, 'dist', 'cli.js'), 'health'], { cwd: root, timeoutMs: 120_000 })
+  lines.push(...(checked.stdout.trim() || lastLine(checked.stderr)).split('\n').filter(Boolean))
+  return { ok: ok && checked.status === 0, lines }
 
   async function rollback(reason: string): Promise<Report> {
     lines.push(`${reason} Going back to ${short(oldCommit)}.`)

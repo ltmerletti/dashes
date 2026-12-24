@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, statfsSync } from 'node:fs'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { settings, type Settings } from '../config.js'
-import { Store } from '../store.js'
+import type { Store } from '../store.js'
 import { runCommand } from './commands.js'
 import type { Report } from './service.js'
 
@@ -24,6 +25,33 @@ export function startHeartbeat(store: Store, intervalMs = 60_000) {
   const timer = setInterval(beat, intervalMs)
   timer.unref()
   return () => clearInterval(timer)
+}
+
+/** Opens the database for reading only. A Store would update an older one while Dashes may be using it. */
+function read<T>(home: string, sql: string, ...args: string[]) {
+  const db = new DatabaseSync(join(home, 'state.sqlite'), { readOnly: true })
+  try {
+    db.exec('PRAGMA busy_timeout = 3000')
+    return db.prepare(sql).get(...args) as T | undefined
+  } finally {
+    db.close()
+  }
+}
+
+/** When Dashes last showed that it is up. */
+export function lastBeat(home: string) {
+  const at = Number(read<{ value: string }>(home, 'SELECT value FROM settings WHERE key=?', HEARTBEAT_KEY)?.value)
+  return at > 0 ? at : undefined
+}
+
+function isAlive(pid: number) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
 }
 
 function ago(ms: number) {
@@ -73,34 +101,30 @@ export async function health(home: string, options: HealthOptions = {}): Promise
   let waiting = 0
   const database = join(home, 'state.sqlite')
   if (existsSync(database)) {
-    let store: Store | undefined
     try {
-      store = new Store(database)
-      const saved = Number(store.get(HEARTBEAT_KEY))
-      if (Number.isFinite(saved) && saved > 0) heartbeat = saved
-      waiting = store.one<{ n: number }>("SELECT count(*) AS n FROM outbox WHERE status='queued'")?.n ?? 0
+      heartbeat = lastBeat(home)
+      waiting = read<{ n: number }>(home, "SELECT count(*) AS n FROM outbox WHERE status='queued'")?.n ?? 0
     } catch {
       fail('Database: could not be read')
-    } finally {
-      store?.close()
     }
   }
 
   if (existsSync(join(home, 'service.lock'))) {
-    const pid = readFileSync(join(home, 'service.lock'), 'utf8').trim()
-    lines.push(/^\d+$/.test(pid) ? `Dashes: running (process ${pid})` : 'Dashes: running')
+    const pid = Number(readFileSync(join(home, 'service.lock'), 'utf8'))
+    if (isAlive(pid)) lines.push(`Dashes: running (process ${pid})`)
+    else fail('Dashes: not running, and it did not stop cleanly')
   } else {
     fail('Dashes: not running')
   }
-  if (heartbeat === undefined) fail('Last worked: never')
-  else if (now - heartbeat > STALE_MS) fail(`Last worked: ${ago(now - heartbeat)}, which is too long`)
-  else lines.push(`Last worked: ${ago(now - heartbeat)}`)
+  if (heartbeat === undefined) fail('Last sign of life: never')
+  else if (now - heartbeat > STALE_MS) fail(`Last sign of life: ${ago(now - heartbeat)}, which is too long`)
+  else lines.push(`Last sign of life: ${ago(now - heartbeat)}`)
 
   const docker = config.sandbox.dockerBinary
-  const answer = await runCommand(docker, ['version', '--format', '{{.Server.Version}}'])
+  const answer = await runCommand(docker, ['version', '--format', '{{.Server.Version}}'], { timeoutMs: 20_000 })
   if (answer.status === 0) lines.push('Docker: ok')
   else fail('Docker: not answering')
-  const images = await runCommand(docker, ['image', 'inspect', config.sandbox.image, config.sandbox.browserImage])
+  const images = await runCommand(docker, ['image', 'inspect', config.sandbox.image, config.sandbox.browserImage], { timeoutMs: 20_000 })
   if (images.status === 0) lines.push('Docker images: ok')
   else fail(`Docker images: missing ${config.sandbox.image} or ${config.sandbox.browserImage}`)
 

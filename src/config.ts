@@ -6,6 +6,7 @@ import { z } from 'zod'
 const id = z.string().min(1)
 const path = z.string().refine(isAbsolute, 'Use a full path')
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a time like 08:00')
+const dollars = z.number().positive().max(100_000)
 const project = z.strictObject({ projectId: id, folder: path })
 
 export const pairing = z.strictObject({
@@ -38,6 +39,20 @@ export const settings = z.strictObject({
       return false
     }
   }, 'Use a timezone like America/New_York'),
+  /** Dollars a day, over which scheduled agent runs wait for the next day. Null for none. */
+  spendingLimits: z.strictObject({ perDay: dollars.nullable(), perJob: dollars.nullable() }).optional(),
+  /** By model provider, as Pi or OpenCode calls it. Requests to these go through Dashes. */
+  requestLimits: z
+    .record(
+      id,
+      z.strictObject({
+        /** The provider's own address, the `baseUrl` or `baseURL` in the agent's settings. */
+        url: z.url({ protocol: /^https?$/ }),
+        perMinute: z.int().positive().optional(),
+        atOnce: z.int().positive().optional(),
+      }),
+    )
+    .default({}),
   quietHours: z.strictObject({ start: clock, end: clock }).nullable().default({ start: '00:00', end: '08:00' }),
   sandbox: z.strictObject({
     image: id,

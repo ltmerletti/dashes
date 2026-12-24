@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { setCommandRunner, type CommandOptions, type CommandResult } from '../src/ops/commands.js'
 import { health, startHeartbeat, HEARTBEAT_KEY } from '../src/ops/health.js'
@@ -110,7 +111,7 @@ describe('service install', () => {
     const unit = join(options.userHome!, '.config', 'systemd', 'user', 'dashes.service')
     const text = readFileSync(unit, 'utf8')
     expect(text).toContain(
-      'ExecStart="/opt/My Node/bin/node" "/srv/Dashes App/dist/ops/supervisor.js" "/opt/My Node/bin/node" "/srv/Dashes App/dist/cli.js" "run"',
+      'ExecStart="/opt/My Node/bin/node" "/srv/Dashes App/dist/cli.js" "run"',
     )
     expect(text).toContain('Environment="PATH=/opt/docker-bin:/usr/bin:/opt/docker bin"')
     expect(text).toContain('Environment="DASHES_HOME=/home/owner/My State"')
@@ -237,7 +238,7 @@ describe('health', () => {
     store.exec("INSERT INTO outbox(body,status) VALUES ('two','queued')")
     store.exec("INSERT INTO outbox(body,status) VALUES ('three','sent')")
     store.close()
-    writeFileSync(join(home, 'service.lock'), '123\n')
+    writeFileSync(join(home, 'service.lock'), String(process.pid))
     return home
   }
   function healthyCalls(handler: (call: Call) => Answer = () => undefined) {
@@ -258,8 +259,8 @@ describe('health', () => {
     })
     expect(report.ok).toBe(true)
     const text = report.lines.join('\n')
-    expect(text).toContain('Dashes: running (process 123)')
-    expect(text).toContain('Last worked: 30 seconds ago')
+    expect(text).toContain(`Dashes: running (process ${process.pid})`)
+    expect(text).toContain('Last sign of life: 30 seconds ago')
     expect(text).toContain('Docker: ok')
     expect(text).toContain('Docker images: ok')
     expect(text).toContain('T3: ok')
@@ -288,13 +289,28 @@ describe('health', () => {
     const report = await health(noLock, { ...check, now })
     expect(report.ok).toBe(false)
     expect(report.lines.join('\n')).toContain('Dashes: not running')
-    expect(report.lines.join('\n')).toContain('Last worked: never')
+    expect(report.lines.join('\n')).toContain('Last sign of life: never')
     const store = new Store(join(home, 'state.sqlite'))
     store.set(HEARTBEAT_KEY, String(now - 10 * 60_000))
     store.close()
     const stale = await health(home, { ...check, now })
     expect(stale.ok).toBe(false)
     expect(stale.lines.join('\n')).toContain('too long')
+
+    writeFileSync(join(home, 'service.lock'), '999999')
+    const crashed = await health(home, { ...check, now })
+    expect(crashed.lines[0]).toBe('Dashes: not running, and it did not stop cleanly')
+  })
+
+  it('does not update the database it looks at', async () => {
+    const home = healthSetup()
+    healthyCalls()
+    const db = new DatabaseSync(join(home, 'state.sqlite'))
+    db.exec('PRAGMA user_version = 3')
+    const report = await health(home, { probeT3: async () => undefined, freeBytes: () => 100 * 1024 ** 3 })
+    expect(report.lines.join('\n')).toContain('Texts waiting to send: 2')
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 3 })
+    db.close()
   })
 
   it('warns and fails under 5 GB free', async () => {
@@ -376,7 +392,7 @@ describe('update', () => {
     const store = new Store(join(home, 'state.sqlite'))
     store.set(HEARTBEAT_KEY, String(Date.now()))
     store.close()
-    writeFileSync(join(home, 'service.lock'), '999\n')
+    writeFileSync(join(home, 'service.lock'), String(process.pid))
     return { root, home, head: OLD }
   }
 
@@ -389,6 +405,7 @@ describe('update', () => {
       failDocker?: boolean
       noNewCommit?: boolean
       createPartialOnFail?: boolean
+      neverUp?: boolean
     } = {},
   ) {
     const calls: Call[] = []
@@ -414,6 +431,7 @@ describe('update', () => {
         return done(0)
       }
       if (file === 'npx') return done(0)
+      if (file === '/usr/bin/node' && args[1] === 'health') return done(0, 'Dashes: running\nDocker: ok\n')
       if (file === '/usr/bin/node') {
         const outDir = args[args.indexOf('--outDir') + 1]
         builds += 1
@@ -433,7 +451,7 @@ describe('update', () => {
         }
         return done(0)
       }
-      if (file === 'systemctl') return done(0)
+      if (file === 'systemctl' && !options.neverUp) startHeartbeat(new Store(join(repo.home, 'state.sqlite')))()
       return done(0)
     })
     return { calls, builds: () => builds }
@@ -481,6 +499,17 @@ describe('update', () => {
       'sandbox',
     ])
     expect(faked.calls.map((call) => call.args)).toContainEqual(['--user', 'restart', 'dashes.service'])
+  })
+
+  it('says so when the new version does not come up', async () => {
+    const repo = repoSetup()
+    const options = updateOptions(repo)
+    mkdirSync(join(options.userHome, '.config', 'systemd', 'user'), { recursive: true })
+    writeFileSync(join(options.userHome, '.config', 'systemd', 'user', 'dashes.service'), '')
+    updateFake(repo, { neverUp: true })
+    const report = await update(repo.home, { ...options, startMs: 100 })
+    expect(report.ok).toBe(false)
+    expect(report.lines.join('\n')).toContain('has not come up yet')
   })
 
   it('skips the Docker build when sandbox/ did not change', async () => {

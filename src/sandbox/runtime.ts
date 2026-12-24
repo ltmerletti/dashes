@@ -5,6 +5,7 @@ import type { AgentRuntime, CheckResult, ToolHandler, ToolSpec, TurnInput, TurnR
 import type { DockerWorkspace, WorkspaceRun } from '../workspace/docker-workspace.js'
 import { bindPiWorkspace } from '../workspace/pi-binding.js'
 import { seen } from '../workspace/pi-extension.js'
+import { Prices } from '../prices.js'
 import { helperPrompt, parseParts, parseReport, type Report } from '../protocol.js'
 import { isThread, publishBinding, resetBindings } from './bindings.js'
 import { sessionCost } from './cost.js'
@@ -41,9 +42,12 @@ class WorkerError extends Error {
   readonly submission?: string
   readonly threadId?: string
   readonly runId?: string
-  constructor(cause: unknown, launched: boolean, readonly cost?: number) {
+  readonly cost?: number
+  readonly listPrice?: boolean
+  constructor(cause: unknown, launched: boolean, bill: Bill = {}) {
     super(cause instanceof Error ? cause.message : 'The worker run failed', { cause })
     const from = (cause ?? {}) as Partial<WorkerError>
+    Object.assign(this, bill)
     this.threadId = from.threadId
     this.runId = from.runId
     if (launched && from.submission !== 'not_submitted') this.code = 'run_failed'
@@ -58,10 +62,8 @@ const notRunning: SocketHandler = async () => {
   throw new Error('Dashes is not expecting that right now. Reply in plain text instead.')
 }
 
-/** What one worker run has cost, its helpers included. */
-interface Bill {
-  dollars?: number
-}
+/** What one run has cost, helpers included. Without a cost if nobody knows. */
+type Bill = Pick<TurnResult, 'cost' | 'listPrice'>
 
 /** Gives every turn its Dashes tools, and every worker turn its own sandbox. */
 export class SandboxRuntime implements AgentRuntime {
@@ -69,11 +71,14 @@ export class SandboxRuntime implements AgentRuntime {
   private readonly waiting: Array<() => void> = []
   private onMainTool = notRunning
   private closeMain?: () => Promise<void>
+  private readonly prices: Prices
 
   constructor(
     private readonly inner: AgentStarter,
     private readonly options: SandboxOptions,
-  ) {}
+  ) {
+    this.prices = new Prices(options.home)
+  }
 
   /** The T3 project leased to this Job's current run. */
   projectForJob = (jobId: string): string => {
@@ -106,8 +111,15 @@ export class SandboxRuntime implements AgentRuntime {
       return onTool(name, args)
     }
     this.onMainTool = handler
+    const bill: Bill = {}
+    const pay = this.meter(this.options.mainFolder, bill)
     try {
-      return await this.inner.run(input, signal, current.resolve)
+      const result = await this.inner.run(input, signal, current.resolve)
+      await pay()
+      return { ...result, ...bill }
+    } catch (error) {
+      await pay()
+      throw error instanceof Error ? Object.assign(error, bill) : error
     } finally {
       current.resolve(undefined)
       if (this.onMainTool === handler) this.onMainTool = notRunning
@@ -144,7 +156,7 @@ export class SandboxRuntime implements AgentRuntime {
     this.leases.set(jobId, slot)
     let launched = false
     const bill: Bill = {}
-    const pay = this.meter(slot, bill)
+    const pay = this.meter(slot.folder, bill)
 
     // Give T3 a plain abort, never the detach used at shutdown. Without its sandbox the agent can only
     // waste tokens, so it should stop.
@@ -220,7 +232,7 @@ export class SandboxRuntime implements AgentRuntime {
         ...result,
         activity,
         pictures,
-        cost: bill.dollars,
+        ...bill,
         settle: async (accepted) => {
           try {
             if (accepted) await run.checkpoint()
@@ -233,16 +245,18 @@ export class SandboxRuntime implements AgentRuntime {
       // Report why the run failed, even if tidying up also fails.
       await release().catch(() => undefined)
       await pay()
-      throw new WorkerError(error, launched, bill.dollars)
+      throw new WorkerError(error, launched, bill)
     }
   }
 
-  /** Call the result once the run in this slot is over. A cost that cannot be read must not fail the run. */
-  private meter({ folder }: Slot, bill: Bill) {
+  /** Call the result once the run in this folder is over. A cost that cannot be read must not fail the run. */
+  private meter(folder: string, bill: Bill) {
     const start = Date.now()
     return async () => {
-      const cost = await sessionCost(this.options.home, folder, start).catch(() => undefined)
-      if (cost !== undefined) bill.dollars = (bill.dollars ?? 0) + cost
+      const spent = await sessionCost(this.options.home, folder, start, this.prices).catch(() => undefined)
+      if (!spent || (spent.unknown && !spent.dollars)) return
+      bill.cost = (bill.cost ?? 0) + spent.dollars
+      if (spent.listPrice) bill.listPrice = true
     }
   }
 
@@ -284,7 +298,7 @@ export class SandboxRuntime implements AgentRuntime {
         for (const wake of this.waiting.splice(0)) wake()
       },
     ]
-    cleanup.push(this.meter(slot, bill))
+    cleanup.push(this.meter(slot.folder, bill))
     try {
       signal.throwIfAborted()
       // A cancelled command ends the whole sandbox, so a helper that stops early lets its last one finish.

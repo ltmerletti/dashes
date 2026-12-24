@@ -3,6 +3,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Settings } from '../config.js'
 import { workspaceTools } from '../workspace/pi-extension.js'
+import { gateAddresses } from '../gate.js'
 import { claimBinding } from './bindings.js'
 
 /**
@@ -28,6 +29,7 @@ const FLAGS = new Set(['--no-session', '--offline', '--no-extensions', '--no-too
 const VALUES = new Set(['--mode', '--session', '--session-dir', '--fork', '--model', '--provider', '--thinking'])
 
 export const extensionPath = fileURLToPath(new URL('./pi-profile.js', import.meta.url))
+export const gateExtensionPath = fileURLToPath(new URL('./pi-gate.js', import.meta.url))
 
 export function planLaunch(home: string, cwd: string, argv: readonly string[], env: NodeJS.ProcessEnv): Launch {
   if (argv.length === 1 && argv[0] === '--version') return { args: ['--version'], env }
@@ -55,10 +57,20 @@ export function planLaunch(home: string, cwd: string, argv: readonly string[], e
   // Dashes supplies its own tools, so no Pi process it starts ever needs T3's address or credential.
   delete clean.T3_MCP_URL
   delete clean.T3_MCP_BEARER_TOKEN
+  delete clean.DASHES_PI_GATE
   const locked = [...passed.filter((arg) => !LOCKED.includes(arg)), ...LOCKED]
+  const throughGate = (main: boolean) => {
+    const addresses = gateAddresses(home, main)
+    if (!addresses.length) return
+    clean.DASHES_PI_GATE = JSON.stringify(addresses)
+    locked.push('--extension', gateExtensionPath)
+  }
 
   // Without a T3 session this is model discovery or title writing, which needs no tools at all.
-  if (!env.T3_MCP_URL) return { args: ['--no-tools', ...locked.filter((arg) => arg !== '--no-tools')], env: clean }
+  if (!env.T3_MCP_URL) {
+    throughGate(false)
+    return { args: ['--no-tools', ...locked.filter((arg) => arg !== '--no-tools')], env: clean }
+  }
 
   const bridge = env.T3_PI_MCP_EXTENSION_PATH
   if (!bridge || extensions.length !== 1 || resolve(extensions[0]) !== resolve(bridge))
@@ -66,6 +78,7 @@ export function planLaunch(home: string, cwd: string, argv: readonly string[], e
   if (!env.T3CODE_THREAD_ID) throw new Error('T3 did not say which thread this is')
 
   const bound = claimBinding(home, cwd, env.T3CODE_THREAD_ID)
+  throughGate(bound.role === 'main')
   clean.DASHES_PI_PROFILE = JSON.stringify(bound)
   if (bound.role === 'worker') clean.DASHES_PI_WORKSPACE_SOCKET = bound.workspaceSocket
   const tools = [...bound.tools.map(({ name }) => name), ...(bound.role === 'worker' ? workspaceTools : [])]

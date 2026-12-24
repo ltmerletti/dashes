@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { ToolSpec, TurnInput } from '../src/contracts.js'
@@ -320,16 +320,46 @@ test('a run costs what its own Pi sessions say, and nothing from before it or be
       join(sessionsFolder(home), `${name}.jsonl`),
       [
         { type: 'session', cwd, timestamp: new Date(at).toISOString() },
-        ...costs.map((total) => ({ type: 'message', message: { usage: { cost: { total } } } })),
+        ...costs.map((total) => ({
+          type: 'message',
+          timestamp: new Date(at).toISOString(),
+          message: { provider: 'go', model: 'm', usage: { input: 10, output: 5, cacheRead: 3, cost: { total } } },
+        })),
       ]
         .map((line) => JSON.stringify(line))
         .join('\n') + '\n{"type":"mess',
     )
-  expect(await sessionCost(home, slotA, start)).toBeUndefined()
+  const list = { cost: async (model: string) => (model === 'go/m' ? 2 : undefined) }
+  expect(await sessionCost(home, slotA, start, list)).toBeUndefined()
   session('mine', slotA, start + 1, 0.25, 0.5)
   session('earlier', slotA, start - 60_000, 8)
   session('other', slotB, start + 1, 16)
-  expect(await sessionCost(home, slotA, start)).toBe(0.75)
+  expect(await sessionCost(home, slotA, start, list)).toEqual({ dollars: 0.75, listPrice: false, unknown: false })
+  // On a subscription Pi may count nothing, and then the list price stands in.
+  session('mine', slotA, start + 1, 0.25, 0)
+  expect(await sessionCost(home, slotA, start, list)).toEqual({ dollars: 2.25, listPrice: true, unknown: false })
+  session('mine', slotA, start + 1, 0)
+  const unknown = { cost: async () => undefined }
+  expect(await sessionCost(home, slotA, start, unknown)).toEqual({ dollars: 0, listPrice: false, unknown: true })
+})
+
+test("the main agent's turn costs what its long session used during that turn", async () => {
+  mkdirSync(sessionsFolder(home))
+  const line = (at: number, total: number) =>
+    JSON.stringify({ type: 'message', timestamp: new Date(at).toISOString(), message: { usage: { cost: { total } } } }) + '\n'
+  const file = join(sessionsFolder(home), 'main.jsonl')
+  writeFileSync(file, `{"type":"session","cwd":"${main}","timestamp":"2026-01-01T00:00:00Z"}\n${line(Date.now() - 60_000, 8)}`)
+  let fail = false
+  const { runtime } = harness(async () => {
+    appendFileSync(file, line(Date.now() + 5, 0.5))
+    if (fail) throw new Error('T3 lost it')
+    return { threadId: 'm', runId: 'r', text: 'hi' }
+  })
+  const input: TurnInput = { role: 'main', requestId: 'm', prompt: 'hi' }
+  expect((await runtime.run(input, never, async () => '')).cost).toBe(0.5)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  fail = true
+  await expect(runtime.run(input, never, async () => '')).rejects.toMatchObject({ message: 'T3 lost it', cost: 0.5 })
 })
 
 test('only a Job with the browser tool gets the browser sandbox', async () => {

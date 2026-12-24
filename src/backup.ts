@@ -14,7 +14,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -444,6 +444,8 @@ async function sanitizeDatabase(file: string, now: number, timezone: string) {
       "SELECT id,schedule,due,retry_at FROM jobs WHERE schedule IS NOT NULL AND state='active'",
     )
     store.atomic(() => {
+      // The conversation went on after the backup, or is in another T3. The next message starts a new one.
+      store.set('mainThread', '')
       store.exec("UPDATE outbox SET status='stale',hold=0 WHERE status IN ('queued','sending','uncertain')")
       for (const job of jobs) {
         const schedule = JSON.parse(job.schedule) as Schedule
@@ -463,17 +465,17 @@ async function sanitizeDatabase(file: string, now: number, timezone: string) {
   await rm(file + '-shm', { force: true })
 }
 
-async function moveCurrentAside(home: string, now: number, skip: Set<string>) {
+/** What a backup can put back. Sign-ins, tokens and T3's folders are not in it and stay where they are. */
+const REPLACED = [DATABASE, DATABASE + '-wal', DATABASE + '-shm', 'config.json', 'pair.json', 'workspaces']
+
+async function moveCurrentAside(home: string, now: number) {
   const stamp = new Date(now).toISOString().replace(/[:.]/g, '-')
   let aside = join(home, `before-restore-${stamp}`)
   for (let n = 2; existsSync(aside); n++) aside = join(home, `before-restore-${stamp}-${n}`)
   await mkdir(aside, { recursive: true, mode: 0o700 })
   await chmod(aside, 0o700)
-  skip.add(basename(aside))
-  for (const name of await readdir(home)) {
-    if (skip.has(name)) continue
-    await rename(join(home, name), join(aside, name))
-  }
+  for (const name of REPLACED)
+    if (existsSync(join(home, name))) await rename(join(home, name), join(aside, name))
   return aside
 }
 
@@ -503,10 +505,7 @@ export async function restore(
     if (manifest.entries.some((entry) => entry.name === DATABASE))
       await sanitizeDatabase(join(staging, DATABASE), now, await stagedTimezone(staging))
 
-    const skip = new Set(['service.lock', 'backups', basename(staging)])
-    const inside = relative(home, file)
-    if (inside && !inside.startsWith('..') && !isAbsolute(inside)) skip.add(inside.split('/')[0]!)
-    const aside = await moveCurrentAside(home, now, skip)
+    const aside = await moveCurrentAside(home, now)
 
     for (const entry of manifest.entries) {
       const to = join(home, entry.name)
@@ -525,8 +524,11 @@ export async function restore(
       message: [
         `Restored ${restored.length} files from ${file}.`,
         `Previous state was moved to ${aside}.`,
-        'Run `dashes login` and `dashes pair` again if sign-in or Telegram pairing is missing.',
-      ].join('\n'),
+        !existsSync(join(home, 't3.json')) && 'Run `dashes login` to sign in to T3.',
+        !existsSync(join(home, 'telegram.token')) && 'Run `dashes pair` to connect the Telegram bot.',
+      ]
+        .filter(Boolean)
+        .join('\n'),
     }
   } finally {
     await rm(staging, { recursive: true, force: true })

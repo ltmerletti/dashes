@@ -80,6 +80,8 @@ export interface TurnResult {
   pictures?: (Picture & { caption: string })[]
   /** In dollars, helpers included. Missing if it is not known. An error can carry it too. */
   cost?: number
+  /** Some of the cost was worked out from list prices, because the agent counted $0, as on a subscription. */
+  listPrice?: boolean
   /**
    * Present when the turn holds a workspace. The caller must call it exactly once, after checking the
    * report and Job revision and before committing the result. True saves the files for the next run,
