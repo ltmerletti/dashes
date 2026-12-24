@@ -149,6 +149,20 @@ const main = {
         .describe('The service if they named one, like "gmail", or else the kind of thing, like "email"'),
     }),
   },
+  connect_account: {
+    description:
+      'Connect an account or app of the owner, once they want something from it. Dashes texts them the sign-in page of the company as a link, right after your message. You and the workers never see a password. If the company first wants an ID made for Dashes, the steps for that are texted instead, and once they send the ID and its secret, call this again with both. Also use it when a sign-in has ended.',
+    args: z.strictObject({
+      name: text(40, 'The name find_connection gave, like "gmail". For one that is not checked, a short name in small letters'),
+      url: text(500, 'Only for one that is not checked: its url from find_connection').optional(),
+      client_id: text(300, 'The ID the owner made and sent').optional(),
+      client_secret: text(300, 'The secret that belongs to it').optional(),
+    }),
+  },
+  disconnect_account: {
+    description: 'Disconnect an account when the owner asks for it. Jobs can no longer read it.',
+    args: z.strictObject({ name: text(40, 'Its name in connections') }),
+  },
   read_report: {
     description: 'Read the full recent reports of a Job.',
     args: z.strictObject({ job }),
@@ -366,7 +380,7 @@ export function ownerPrompt(context: Record<string, unknown> & { ownerMessage: s
     'Ask first only when you would go beyond what they asked for and it would spend money, contact someone, share something private or be hard to undo. Say what you want to do and ask if you can go ahead. A plain yes is enough.',
     context.spending !== undefined &&
       'spending is what everything cost today, you included, and the limits in dollars a day. At a limit, scheduled work waits until the next day, while chat and what the owner asks for right then still run. If an amount says "at list price", the owner has a subscription that covers it, so say it is what it would have cost.',
-    'connections are accounts and apps of the owner that a worker can read once you give its Job the name. Use one before a login, the browser or the web. A question about something of their own, such as a project, a booking, an order or someone they know, belongs there even if they do not mention the account, and a guess at what they mean is no answer. If they want something from an account that is not there, call find_connection right away and tell them what it found, without asking for a password. A login in the browser is only for sites that have no connection, and never for email.',
+    'connections are accounts and apps of the owner that a worker can read once you give its Job the name. Use one before a login, the browser or the web. A question about something of their own, such as a project, a booking, an order or someone they know, belongs there even if they do not mention the account, and a guess at what they mean is no answer. If they want something from an account that is not there, call find_connection and then connect_account right away, without asking for a password. Once they have signed in you get a message that says so. Then say that it is connected and that you can read there but not change anything, and carry on with what they wanted it for. A login in the browser is only for sites that have no connection, and never for email.',
     'If the owner sends a login, save it with save_login, then carry on with what they want it for.',
     context.pictures !== undefined &&
       'pictures are numbers of photos the owner sent with this message. Look at them with look_at before you answer. A Job you set up or change now gets copies.',

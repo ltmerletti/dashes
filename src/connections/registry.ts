@@ -26,7 +26,7 @@ export async function findServers(words: string[], signal: AbortSignal) {
   const wanted = words.map((word) => word.toLowerCase())
   const checked = known
     .filter(({ name, by, about }) => wanted.some((word) => `${name} ${by} ${about}`.toLowerCase().includes(word)))
-    .map(({ name, by, about }) => ({ name, runBy: by, about, connect: `dashes connections add ${name}` }))
+    .map(({ name, by, about }) => ({ name, runBy: by, about }))
   if (checked.length) return { checked }
   const found = await Promise.all(
     wanted.map(async (search) => {
@@ -42,7 +42,7 @@ export async function findServers(words: string[], signal: AbortSignal) {
       const at = URL.parse(url)
       return type === 'streamable-http' && at?.protocol === 'https:' && `.${at.hostname}`.endsWith(`.${domain}`)
     })?.url
-    return url ? [{ runBy: domain, about: description.slice(0, 160), connect: `dashes connections add NAME ${url}` }] : []
+    return url ? [{ runBy: domain, about: description.slice(0, 160), url }] : []
   })
   return { notChecked: notChecked.slice(0, 10) }
 }

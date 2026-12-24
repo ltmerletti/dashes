@@ -272,7 +272,7 @@ async function manageConnections(home: string, args: string[], signal: AbortSign
       params: server?.params,
       signal: AbortSignal.any([signal, AbortSignal.timeout(20 * 60_000)]),
       async askClient() {
-        console.log(server?.client ?? `${name} wants an ID that you make in its developer settings. If it gives out keys instead, use --key.`)
+        console.log(server?.client?.() ?? `${name} wants an ID that you make in its developer settings. If it gives out keys instead, use --key.`)
         const id = await ask('Client ID:', { signal })
         return { id, secret: (await ask('Client secret, if there is one:', { hidden: true, signal })) || undefined }
       },

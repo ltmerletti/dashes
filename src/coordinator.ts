@@ -12,7 +12,8 @@ import {
   type TurnResult,
   type WorkerTool,
 } from './contracts.js'
-import type { Connections } from './connections/index.js'
+import { connectionName, type Connections } from './connections/index.js'
+import type { Connector } from './connections/connect.js'
 import { findServers } from './connections/registry.js'
 import { siteName, type Logins } from './logins.js'
 import type { Picture } from './picture.js'
@@ -79,7 +80,9 @@ export interface CoordinatorOptions {
   /** The logins the owner saved. */
   logins?: Logins
   /** The accounts and apps they connected. */
-  connections?: Pick<Connections, 'list' | 'commands'>
+  connections?: Pick<Connections, 'list' | 'commands' | 'remove'>
+  /** Signs in to new ones from the chat. */
+  connector?: Pick<Connector, 'start' | 'paste'>
 }
 
 interface Failure {
@@ -106,6 +109,8 @@ interface Made {
   again?: boolean
   /** Passwords the owner sent in this turn, which must not be repeated or kept. */
   secrets?: string[]
+  /** Texts from Dashes itself that go out after the message of the agent. */
+  after?: string[]
 }
 interface Change {
   name?: string
@@ -259,7 +264,10 @@ export class Coordinator {
   private limits: SpendingLimits
   private readonly saveLimits: (limits: SpendingLimits) => void
   private readonly logins: Logins | undefined
-  private readonly connections: Pick<Connections, 'list' | 'commands'> | undefined
+  private readonly connections: Pick<Connections, 'list' | 'commands' | 'remove'> | undefined
+  private readonly connector: Pick<Connector, 'start' | 'paste'> | undefined
+  /** Addresses that find_connection gave, so that nothing an agent read somewhere else can be connected. */
+  private readonly offered = new Set<string>()
   private readonly chat: string
 
   constructor(
@@ -283,6 +291,7 @@ export class Coordinator {
     this.saveLimits = options.saveSpendingLimits ?? (() => undefined)
     this.logins = options.logins
     this.connections = options.connections
+    this.connector = options.connector
     this.chat = options.channelName === 'telegram' ? 'Telegram and T3' : 'T3'
     this.offsetKey = options.channelName ? `offset:${options.channelName}` : 'offset'
     this.checks = new Checks(store, this.now, this.timezone, this.minIntervalSeconds, options.checkTrialRuns)
@@ -332,6 +341,8 @@ export class Coordinator {
       if (command) return this.command(() => this.control(command[1].toLowerCase(), Number(command[2] ?? 0)))
       if (event.text.trim().toLowerCase() === 'stop')
         return this.command(() => this.control('stop', this.stopTarget(event)))
+      // It holds a code, and the sign-in is waiting for it.
+      if (this.connector?.paste(event.text)) return
       if (this.answer(event)) return
       db.queue('owner', event.text, { replyTo: event.replyTo, message: event.messageId })
       this.warnIfStuck()
@@ -697,9 +708,10 @@ export class Coordinator {
       throw new Refusal('The list of connections could not be searched. Say so, and that they can ask again later.')
     })
     if (checked)
-      return `${JSON.stringify(checked)}\nThese are run by the company itself and come checked with Dashes. Tell the owner which one fits and that it takes one command on the server, where Dashes runs. It opens the sign-in page of the company. Dashes can then only read there, and neither you nor a worker gets a password. Once it is connected they can just ask again.`
+      return `${JSON.stringify(checked)}\nThese are run by the company itself and come checked with Dashes. If one is clearly what the owner means, call connect_account with its name now. If several could be, ask which one they use.`
+    for (const { url } of notChecked ?? []) this.offered.add(url)
     if (notChecked?.length)
-      return `${JSON.stringify(notChecked)}\nNobody has checked these. runBy is the domain the publisher proved to own. Offer one only if that domain belongs to the company the owner means, and say that it is not on the checked list. If none does, say that there is no official connection.`
+      return `${JSON.stringify(notChecked)}\nNobody has checked these. runBy is the domain the publisher proved to own. Offer one only if that domain belongs to the company the owner means, say that it is not on the checked list, and call connect_account once they agree. If none does, say that there is no official connection.`
     return 'There is no official connection for this. Say so.'
   }
 
@@ -709,22 +721,66 @@ export class Coordinator {
     if (!this.logins || !site) throw new Refusal(`${name} is not a site a login can be saved for. Use its name, like example.com.`)
     this.logins.save(site, username, password)
     const messages = this.store.forget(turn.id, password, '[password]')
-    const note = `Your login for ${site} is saved. The message with your password also went through ${this.chat}.`
-    const receipt = `${note} Tell the owner that in one plain sentence, without the password.`
-    this.store.exec(
-      'INSERT OR REPLACE INTO actions(turn,call,receipt,note) VALUES (?,?,?,?)',
-      turn.id,
-      JSON.stringify({ name: 'save_login', args: { site } }),
-      receipt,
-      note,
+    const receipt = this.noteAction(
+      turn,
+      { name: 'save_login', args: { site } },
+      `Your login for ${site} is saved. The message with your password also went through ${this.chat}.`,
+      'Tell the owner that in one plain sentence, without the password.',
     )
-    if (!this.channel.remove || !messages.length) return receipt
+    return `${receipt}${await this.removeMessages(messages)}`
+  }
+
+  private noteAction(turn: Turn, call: object, note: string, more: string) {
+    const receipt = `${note} ${more}`
+    this.store.exec('INSERT OR REPLACE INTO actions(turn,call,receipt,note) VALUES (?,?,?,?)', turn.id, JSON.stringify(call), receipt, note)
+    return receipt
+  }
+
+  /** Deletes messages that held a secret from the chat, and says for the agent how that went. */
+  private async removeMessages(messages: string[]) {
+    if (!this.channel.remove || !messages.length) return ''
     try {
       for (const message of messages) await this.channel.remove(message, AbortSignal.timeout(10_000))
-      return `${receipt} Their message was deleted from the chat.`
+      return ' Their message was deleted from the chat.'
     } catch {
-      return `${receipt} Dashes could not delete their message from the chat, so say that they may want to.`
+      return ' Dashes could not delete their message from the chat, so say that they may want to.'
     }
+  }
+
+  private async connectAccount(
+    turn: Turn,
+    { name, url, client_id: id, client_secret: secret }: { name: string; url?: string; client_id?: string; client_secret?: string },
+    made: Made,
+  ) {
+    if (!this.connector) throw new Refusal('Accounts cannot be connected from this chat.')
+    if (!connectionName.safeParse(name).success) throw new Refusal('Name it with small letters, digits and dashes, like work-mail.')
+    if (url && !this.offered.has(url)) throw new Refusal('Only an address that find_connection gave can be connected. Call that first.')
+    const messages = secret ? this.store.forget(turn.id, secret, '[secret]') : []
+    const started = await this.connector
+      .start(name, { url, id, secret }, (error) => this.signedIn(name, error))
+      .catch((error: unknown) => {
+        const why = error instanceof Error ? error.message : 'something went wrong'
+        throw new Refusal(`The sign-in could not start: ${why}. If ${name} is not a name from find_connection, call that first.`)
+      })
+    const removed = await this.removeMessages(messages)
+    if ('steps' in started) {
+      made.after = [`${started.steps}\n\nThen send me both here. I'll save the secret and delete your message.`]
+      return `Dashes texts the owner the steps right after your message, word for word. So only say, in a line, that ${name} needs a small setup once and that the steps follow.`
+    }
+    if (!started.link) return `${name} needs no sign-in, so it is connected.${removed}`
+    const note = `Sign in to ${name} here: ${started.link}${started.returns ? '' : "\n\nAt the end your browser shows a page that doesn't load. Copy its address and send it to me."}`
+    made.after = [note]
+    this.noteAction(turn, { name: 'connect_account', args: { name } }, note, '')
+    return `Dashes texts the owner the link right after your message. It works for 20 minutes. So only say, in a line, that they can sign in with the link that follows. You get a message once they have.${removed}`
+  }
+
+  /** The owner came back from the sign-in page, so the main agent carries on with what they wanted. */
+  private signedIn(name: string, error?: string) {
+    this.transact(() => {
+      if (error) this.tell(`Signing in to ${name} didn't work: ${error}. Want me to send you a new link?`, { now: true })
+      else this.store.queue('owner', `I signed in to ${name}.`)
+    })
+    this.tick()
   }
 
   /** Runs the Job again with a code that a site asked the owner for. */
@@ -1699,6 +1755,16 @@ export class Coordinator {
         ;(made.secrets ??= []).push(password)
         return this.saveLogin(turn, site, username, password)
       }
+      if (call.name === 'connect_account') {
+        if (call.args.client_secret) (made.secrets ??= []).push(call.args.client_secret)
+        return this.connectAccount(turn, call.args, made)
+      }
+      if (call.name === 'disconnect_account') {
+        const { name } = call.args
+        if (!this.connections?.remove(name)) throw new Refusal(`There is no connection called ${name}.`)
+        this.taught.delete(name)
+        return this.noteAction(turn, call, `${name} is disconnected.`, 'Tell the owner, and that they can also remove Dashes in the settings of that account.')
+      }
       if (call.name === 'enter_code') return this.enterCode(turn, call.args.job, call.args.site, call.args.code)
       return this.act(turn, conceal(call, made.secrets))
     }
@@ -1874,6 +1940,7 @@ export class Coordinator {
       if (!made.again && this.ending(turn)) this.end(job!)
     } else {
       this.tell(text || this.notes(this.actions(turn.id)))
+      for (const more of text ? (made.after ?? []) : []) this.tell(more, { now: true })
     }
     if (
       Number(db.get('mainTurns')) >= this.maxMainTurns &&

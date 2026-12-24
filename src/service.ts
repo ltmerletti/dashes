@@ -5,6 +5,7 @@ import { readPrivate, replacePrivate, settings, type Settings } from './config.j
 import { startGate } from './gate.js'
 import { Coordinator, type CoordinatorOptions } from './coordinator.js'
 import { startHeartbeat } from './ops/health.js'
+import { Connector } from './connections/connect.js'
 import { Connections } from './connections/index.js'
 import { Logins } from './logins.js'
 import { leadTools, mainTools, workerTools } from './protocol.js'
@@ -105,6 +106,7 @@ export function createService(
   })
   const logins = new Logins(home)
   const connections = new Connections(home)
+  const connector = new Connector(home, connections)
   const slots = [...config.workerProjects, ...(config.spareProject ? [config.spareProject] : [])]
   // Each needs the other: T3 asks which project a Job's run was given, and the sandbox starts T3 turns.
   const t3 = t3Runtime(config, token, (jobId) => runtime.projectForJob(jobId))
@@ -137,6 +139,7 @@ export function createService(
     turnTimeoutMs: sandbox.minutes * 60_000,
     logins,
     connections,
+    connector,
     ...options,
   })
   return {
@@ -169,6 +172,7 @@ export function createService(
         if (stopped.signal.aborted) throw stopped.signal.reason
       } finally {
         backups?.stop()
+        connector.stop()
         stopBeat()
         await app.stop(new T3Detach())
         await runtime.stop()

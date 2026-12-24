@@ -84,7 +84,7 @@ If the owner asks for something that is not connected, the main agent calls `fin
 
 How it works:
 
-1. `dashes connections add` signs in with OAuth and PKCE, or takes a key with `--key`. The token goes in `connections.json` in the state folder, readable only by the user Dashes runs as.
+1. The main agent calls `connect_account`. Dashes texts the owner a link, which works for 20 minutes and leads to the sign-in page of the company. That page sends the browser back to `/callback` on port 3774, which `tailscale serve` shows to the owner's devices under https. Dashes asks Tailscale for that address each time. If there is none, the owner sends the address their browser ended on, and Dashes takes the code from it without showing it to an agent. The main agent then gets a message that the owner signed in and carries on. Only servers on the list, or addresses that `find_connection` gave, can be connected this way. `dashes connections add` does the same on the server, and takes a key with `--key`. Both use OAuth with PKCE. The token goes in `connections.json` in the state folder, readable only by the user Dashes runs as.
 2. Only tools that the server marks with `readOnlyHint` are allowed, unless the owner picks others with `--tools`.
 3. When a run with connections starts, Dashes starts `mcp --serve` in its container with `docker exec` and keeps its input and output. `mcp gmail TOOL JSON` in the container asks it through `/tmp/dashes-mcp.sock`.
 4. Dashes checks that the Job has that connection and that the tool is allowed, calls the server itself and sends back the answer. The container never holds the token. Quick checks work the same way.
