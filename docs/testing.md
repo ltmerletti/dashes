@@ -53,4 +53,14 @@ Seen live on the night of 23 December 2026, with the same hourly Jobs given to t
 - Hy4.1 used about $0.39 at list price, tests included. An ordinary check cost between $0.001 and $0.015. On a subscription OpenCode counts $0, and Dashes showed $0 too at the time.
 - News found during quiet hours was held. Dashes was off from 3:00 to 9:24, and sent it when it came back.
 
-Not yet tried live: eBay with the new browser, pictures with Pi, Telegram's real servers, `setup` with a person approving in the browser, signing in from another machine by pasting the address back, a week of unattended use, and T3 and Pi on Linux. The test suite passes on Linux, including the Docker tests but not the Pi ones. The [acceptance checklist](../FEATURES.md) stays unticked until each whole scenario passes.
+Seen live over Telegram on 24 December 2026, with Hy4.1 Flash:
+
+- Texts, photos and a PDF arrived. About one connection in eight to Telegram broke before anything was sent, and Dashes now tries those again.
+- A reminder repeated after 2 minutes without an answer, and stopped at the next text from the owner.
+- A watch every 5 minutes ran as a script alone, 7 times in 30 minutes, after 3 agent runs that checked it. When one entry was removed from its saved list, the next run reported it as new, and the agent worked out that the list was damaged.
+- A chat of 128 messages went through three new threads. All 15 questions about things said at the start were answered right. Details from old pasted notes were lost until search_chat was added.
+- Asked who did the work, the main agent said it did everything itself, because its prompt told it never to mention workers. It tells the truth now.
+- What Dashes counted as cost matched OpenCode's token records to five decimals, $0.086 over 26 turns.
+- After Dashes was stopped in the middle of two runs, both started again by themselves.
+
+Not yet tried live: eBay with the new browser, pictures with Pi, a login on a real site, the service on Linux, `setup` with a person approving in the browser, signing in from another machine by pasting the address back, a week of unattended use, and T3 and Pi on Linux. The test suite passes on Linux, including the Docker tests but not the Pi ones. The [acceptance checklist](../FEATURES.md) stays unticked until each whole scenario passes.
