@@ -26,7 +26,7 @@ export interface SendFailure {
 
 export interface Channel {
   receive(offset: number, accept: (event: Inbound) => Promise<void>, signal: AbortSignal): Promise<void>
-  /** With a picture, the text is its caption. */
+  /** With a picture or a file, the text is its caption. */
   send(text: string, signal: AbortSignal, picture?: Picture): Promise<{ messageId: string }>
   /** Deletes a message of the owner, if the channel can. */
   remove?(messageId: string, signal: AbortSignal): Promise<void>
@@ -86,7 +86,7 @@ export interface TurnResult {
   /** The agent's last message. Empty if it ended without one. */
   text: string
   activity?: Activity
-  /** The pictures its last report named. */
+  /** The pictures and files its last report named. */
   pictures?: (Picture & { caption: string })[]
   /** In dollars, helpers included. Missing if it is not known. An error can carry it too. */
   cost?: number

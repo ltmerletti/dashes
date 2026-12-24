@@ -105,7 +105,7 @@ The defaults are `/usr/local/bin/docker`, `/var/run/docker.sock`, and `python:3.
 | --- | --- |
 | Open | Allows one run per Job and records its container names in `<job>.lock`, creates a fresh container (and optional internal network + egress proxy), and restores the last promoted checkpoint. Different Jobs can run concurrently. |
 | Shell | Executes POSIX shell commands from `/workspace` at UID and GID 1000 with a per-operation `DASHES_OP` marker. |
-| Files | Lists directories, reads or writes UTF-8 files, and reads or writes pictures up to 3 MiB under `/workspace`. Rejects absolute paths, parent traversal, and symlink traversal. |
+| Files | Lists directories, reads or writes UTF-8 files, reads or writes pictures up to 3 MiB, and reads files for the owner up to 10 MiB, all under `/workspace`. Rejects absolute paths, parent traversal, and symlink traversal. |
 | Timeout / Output overflow | Kills the `docker exec` client and kills the command's processes inside the container (matching `DASHES_OP`, process group, session, and descendants). Returns a recoverable error result (`exitCode: 124` for timeout, `125` for combined output limit) so the run stays usable. If cleanup fails, the run is cancelled and destroyed. |
 | Checkpoint | Stops background processes, streams a tar archive of the files to disk, keeps symlinks without following them, skips special files with warnings (capped at 50 detailed lines plus a summary count), removes worker (and proxy/network), then atomically renames the archive into place. |
 | Cancel | Revokes the run, aborts active commands, force-removes the worker container, force-removes the proxy container, removes the internal network, and removes the lock file. The last promoted checkpoint remains intact. |

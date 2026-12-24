@@ -244,6 +244,34 @@ describe('conversation', () => {
     expect(turns[3].context.recentMessages).toContain('owner: two')
   })
 
+  it('can search the whole chat, also what the summary left out', async () => {
+    let found: { who: string; text: string }[] = []
+    let nothing = ''
+    const { ask, advance, turns } = setup(
+      {
+        owner: async (message, { call }) => {
+          if (!message.startsWith('which')) return 'Noted, the blue one'
+          found = JSON.parse(String(await call('search_chat', { words: ['TILE', 'blue', 'bathroom'] })))
+          nothing = String(await call('search_chat', { words: ['100%'] }))
+          return 'KX-2207'
+        },
+      },
+      { maxMainTurns: 2 },
+    )
+    await ask('we took the tile KX-2207 for the bathroom')
+    for (let i = 0; i < 9; i++) {
+      await advance(MINUTE)
+      await ask(`message ${i}`)
+    }
+    await advance(MINUTE)
+    await ask('which bathroom tile was it?')
+    expect(turns.at(-1)!.context.recentMessages?.join() ?? '').not.toContain('KX-2207')
+    // The best match comes first, and the question itself is not an answer.
+    expect(found[0]).toMatchObject({ who: 'owner', text: 'we took the tile KX-2207 for the bathroom' })
+    expect(found).toHaveLength(11)
+    expect(nothing).toBe('Nothing in the chat has any of those words.')
+  })
+
   it('splits long answers so the channel accepts them', async () => {
     const { ask, sent } = setup({ owner: () => 'word '.repeat(1500) })
     await ask('hello')
@@ -1705,6 +1733,35 @@ describe('what a night of real use turned up', () => {
     expect(db.job(1)!.state).toBe('active')
   })
 
+  it('sends a reminder again until the owner writes something', async () => {
+    const { ask, advance, sent, db, turns } = setup({
+      owner: async (message, { call }) => {
+        if (message === 'bread')
+          await call('remind', { name: 'Bread', text: 'Bread out', at: '2026-01-05T10:10', again: { every: '5m', times: 3 } })
+        if (message === 'pills')
+          await call('remind', { name: 'Pills', text: 'Pills', times: ['12:00'], again: { every: '10m', times: 1 } })
+        return 'ok'
+      },
+    })
+    await ask('bread')
+    expect(db.job(1)!.again).toEqual({ every: 300, times: 3 })
+    await advance(10 * MINUTE)
+    await advance(5 * MINUTE)
+    expect(sent).toEqual(['ok', 'Bread out', 'Bread out'])
+    await ask('got it')
+    expect(JSON.stringify(turns.at(-1)!.context)).toContain('sent again every 5 minutes until they write something, at most 3 times')
+    for (let i = 0; i < 6; i++) await advance(5 * MINUTE)
+    expect(sent).toEqual(['ok', 'Bread out', 'Bread out', 'ok'])
+
+    // Without an answer it gives up, and one that repeats starts over the next day.
+    await ask('pills')
+    for (let i = 0; i < 12; i++) await advance(10 * MINUTE)
+    expect(sent.slice(5)).toEqual(['Pills', 'Pills'])
+    await advance(24 * HOUR)
+    await advance(10 * MINUTE)
+    expect(sent.slice(5)).toEqual(['Pills', 'Pills', 'Pills', 'Pills'])
+  })
+
   it('needs one time for a reminder, and does not treat one as work', async () => {
     const refusals: string[] = []
     const { ask } = setup({
@@ -1841,6 +1898,26 @@ describe('pictures', () => {
     })
     await ask('watch towers')
     expect(sent.at(-1)).not.toBe('The front')
+  })
+
+  it('and files are told apart, and a file cannot be looked at', async () => {
+    const pdf = { type: 'application/octet-stream', name: 'sheet.pdf', data: Buffer.from('a page').toString('base64') }
+    const { ask, sent, channel } = setup({
+      owner: start,
+      worker: async ({ call }) => {
+        await finish(call, { ...report, files: [{ path: 'sheet.pdf', caption: 'The sheet' }] })
+        return { text: '', pictures: [{ ...photo, caption: 'The front' }, { ...pdf, caption: 'The sheet' }] }
+      },
+      review: async ({ call, context }) => {
+        expect(context.report.pictures).toEqual([{ picture: 1, caption: 'The front' }])
+        expect(context.report.files).toEqual([{ name: 'sheet.pdf', caption: 'The sheet' }])
+        await expect(call('look_at', { picture: 2 })).rejects.toThrow(/no picture 2/)
+        return 'Here it is'
+      },
+    })
+    await ask('make a sheet')
+    expect(sent).toEqual(['On it', 'Here it is', 'The front', 'The sheet'])
+    expect(channel.send.mock.calls.slice(2).map(([, , picture]) => picture)).toEqual([photo, pdf])
   })
 
   it('the owner sends can be looked at and go to the Job they started', async () => {

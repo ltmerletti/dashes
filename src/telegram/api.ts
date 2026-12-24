@@ -170,11 +170,13 @@ function parseJsonBody(raw: string): { ok: true; value: unknown } | { ok: false 
   }
 }
 
-function photoForm(chatId: string, caption: string, { type, data }: Picture): FormData {
+function uploadForm(chatId: string, caption: string, { type, data, name }: Picture): FormData {
   const form = new FormData()
   form.set('chat_id', chatId)
   form.set('caption', caption)
-  form.set('photo', new Blob([Buffer.from(data, 'base64')], { type }), `photo.${type.split('/')[1]}`)
+  const bytes = new Blob([Buffer.from(data, 'base64')], { type })
+  if (name) form.set('document', bytes, name)
+  else form.set('photo', bytes, `photo.${type.split('/')[1]}`)
   return form
 }
 
@@ -332,7 +334,7 @@ export class BotApiClient {
   ): Promise<{ messageId: string }> {
     assertValidId(params.chatId, 'chatId')
     const { chatId, text, picture } = params
-    const method = picture ? 'sendPhoto' : 'sendMessage'
+    const method = picture?.name ? 'sendDocument' : picture ? 'sendPhoto' : 'sendMessage'
     const limit = picture ? TELEGRAM_MAX_CAPTION_LENGTH : TELEGRAM_MAX_MESSAGE_LENGTH
 
     if (text.trim().length === 0) {
@@ -350,7 +352,7 @@ export class BotApiClient {
     try {
       ;({ response, raw } = await this.request(
         method,
-        picture ? photoForm(chatId, text, picture) : { chat_id: chatId, text },
+        picture ? uploadForm(chatId, text, picture) : { chat_id: chatId, text },
         signal,
       ))
     } catch (cause) {

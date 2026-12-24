@@ -33,6 +33,11 @@ export interface Job {
   asked: string | null
   /** 1 if `objective` is a text to send to the owner when it is due, which takes no worker. */
   reminder: number
+  /** For a reminder that is sent again until the owner writes something: how long to wait in seconds, and how often. */
+  again: { every: number; times: number } | null
+  /** When it is sent again if the owner has written nothing by then. */
+  again_at: number | null
+  again_left: number
   /** How often the owner wants it checked, in seconds, if that is faster than an agent can run. */
   check_every: number | null
   /** What a check printed, until an agent run has dealt with it. */
@@ -156,6 +161,11 @@ const migrations = [
   ALTER TABLE turns ADD COLUMN message TEXT;`,
 
   `ALTER TABLE checks ADD COLUMN trial INTEGER NOT NULL DEFAULT 3;`,
+
+  `ALTER TABLE pictures ADD COLUMN name TEXT;
+  ALTER TABLE jobs ADD COLUMN again TEXT;
+  ALTER TABLE jobs ADD COLUMN again_at INTEGER;
+  ALTER TABLE jobs ADD COLUMN again_left INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */
@@ -218,6 +228,7 @@ export class Store {
       tools: JSON.parse(String(job.tools)),
       logins: JSON.parse(String(job.logins)),
       corrections: JSON.parse(String(job.corrections)),
+      again: job.again && JSON.parse(String(job.again)),
     }))
   }
   job(id: number): Job | undefined {
@@ -236,17 +247,18 @@ export class Store {
     )
     return Number(lastInsertRowid)
   }
-  /** Keeps the pictures the owner sent, or a report came with. After a month only their captions are left. */
+  /** Keeps the pictures the owner sent, or the pictures and files a report came with. After a month only their captions are left. */
   addPictures(turn: number, pictures: (Picture & { caption?: string })[], now: number) {
     this.exec("UPDATE pictures SET data=x'' WHERE at<?", now - 30 * 24 * 60 * 60_000)
-    for (const { caption = '', type, data } of pictures)
+    for (const { caption = '', type, data, name } of pictures)
       this.exec(
-        'INSERT INTO pictures(turn,caption,type,data,at) VALUES (?,?,?,?,?)',
+        'INSERT INTO pictures(turn,caption,type,data,at,name) VALUES (?,?,?,?,?,?)',
         turn,
         caption,
         type,
         Buffer.from(data, 'base64'),
         now,
+        name ?? null,
       )
   }
   /**
@@ -280,11 +292,26 @@ export class Store {
     return found
   }
   picture(id: number): Picture | undefined {
-    const row = this.one<{ type: string; data: Uint8Array }>(
-      'SELECT type,data FROM pictures WHERE id=? AND length(data)>0',
+    const row = this.one<{ type: string; data: Uint8Array; name: string | null }>(
+      'SELECT type,data,name FROM pictures WHERE id=? AND length(data)>0',
       id,
     )
-    return row && { type: row.type, data: Buffer.from(row.data).toString('base64') }
+    return row && { type: row.type, data: Buffer.from(row.data).toString('base64'), ...(row.name && { name: row.name }) }
+  }
+  /** Messages both ways that have any of the words, the ones with the most and rarest first. `except` is left out. */
+  searchChat(words: string[], except: number) {
+    const chat = `(SELECT 'owner' AS who,body,started AS at,NULL AS job FROM turns WHERE kind='owner' AND started IS NOT NULL AND id!=${Number(except)}
+      UNION ALL SELECT 'you',body,at,job FROM outbox WHERE status='sent')`
+    const wanted = [...new Set(words.map((word) => word.toLowerCase()))]
+    const found = wanted.map((word) => ({
+      word,
+      n: this.one<{ n: number }>(`SELECT count(*) AS n FROM ${chat} WHERE instr(lower(body),?)`, word)!.n,
+    }))
+    const score = found.map(() => '(instr(lower(body),?)>0)*?').join('+')
+    return this.rows<{ who: string; body: string; at: number; job: number | null }>(
+      `SELECT who,body,at,job FROM (SELECT *,${score} AS score FROM ${chat}) WHERE score>0 ORDER BY score DESC,at DESC LIMIT 12`,
+      ...found.flatMap(({ word, n }) => [word, 1 / Math.max(n, 1)]),
+    )
   }
   /**
    * T3 recognises a repeated request only within one sign-in. After a new one, unfinished chat turns

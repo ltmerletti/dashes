@@ -153,9 +153,9 @@ function harness(inner: AgentStarter['run'], files: Record<string, string> = {})
         serveLogins: (answer) => (opened.answer = answer),
         execute: async (op) => {
           if (op.op === 'put') files[op.path] = op.content
-          if (op.op === 'look') {
+          if (op.op === 'look' || op.op === 'take') {
             const data = files[op.path.replace('/workspace/', '')]
-            return data ? { exitCode: 0, stdout: data, stderr: '' } : { exitCode: 1, stdout: '', stderr: 'no such file' }
+            return data !== undefined ? { exitCode: 0, stdout: data, stderr: '' } : { exitCode: 1, stdout: '', stderr: 'no such file' }
           }
           return { exitCode: op.op === 'shell' && op.command === 'false' ? 1 : 0, stdout: job, stderr: '' }
         },
@@ -279,6 +279,23 @@ test('photos from the owner go in before the start, and pictures in a report com
   expect(result.activity).toEqual({ commands: 0, failedCommands: 0 })
   await result.settle!(true)
   expect(runs[0].checkpoint).toHaveBeenCalledOnce()
+})
+
+test('files in a report come out as they are, under their own names', async () => {
+  const pdf = Buffer.from('%PDF a page').toString('base64')
+  const { runtime } = harness(async () => {
+    const at = attach(slotA, 't1')
+    const finish = (path: string) =>
+      callTool(at.tools, 't1', 'finish', { outcome: 'result', summary: 'Made it', files: [{ path, caption: 'The sheet' }] })
+    await expect(finish('gone.pdf')).rejects.toThrow(/Could not read the file gone.pdf: no such file/)
+    await expect(finish('empty.pdf')).rejects.toThrow(/empty.pdf is empty/)
+    await finish('/workspace/out/sheet.pdf')
+    return { threadId: 't1', runId: 'r', text: '' }
+  }, { 'out/sheet.pdf': pdf, 'empty.pdf': '' })
+  const result = await runtime.run(turn('1'), never, async () => 'ok')
+  expect(result.pictures).toEqual([
+    { type: 'application/octet-stream', name: 'sheet.pdf', data: pdf, caption: 'The sheet' },
+  ])
 })
 
 test('a lead shares its sandbox with helpers, which queue for places and report back to it', async () => {

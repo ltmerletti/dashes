@@ -14,6 +14,7 @@ DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 FILE_BYTES = 65536
 PICTURE_BYTES = 3 * 1024 * 1024
+SENT_BYTES = 10 * 1024 * 1024
 MAX_WARNINGS = 50
 skipped_count = 0
 
@@ -220,15 +221,15 @@ try:
                         os.close(above)
             parent = open_dir(parts[:-1])
             try:
-                if action in ("read", "look"):
+                if action in ("read", "look", "take"):
                     with os.fdopen(os.open(parts[-1], READ, dir_fd=parent), "rb") as source:
                         if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                             raise ValueError("read requires a regular file")
-                        limit = FILE_BYTES if action == "read" else PICTURE_BYTES
+                        limit = {"read": FILE_BYTES, "look": PICTURE_BYTES, "take": SENT_BYTES}[action]
                         data = source.read(limit + 1)
                         if len(data) > limit:
                             raise ValueError("file exceeds size limit")
-                        if action == "look":
+                        if action != "read":
                             import base64
                             data = base64.b64encode(data)
                         sys.stdout.buffer.write(data)
