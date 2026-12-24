@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { runCommand } from './commands.js'
 
 const LABEL = 'com.dashes.service'
@@ -88,7 +89,7 @@ function systemdEnv(key: string, value: string) {
 
 export function systemdUnit(home: string, options: ServiceOptions = {}) {
   const ctx = context(home, options)
-  const exec = [ctx.nodePath, ctx.supervisorPath, ctx.nodePath, ctx.cliPath, 'run'].map(systemdExec).join(' ')
+  const exec = [ctx.nodePath, ctx.cliPath, 'run'].map(systemdExec).join(' ')
   const environment = [`Environment=${systemdEnv('PATH', ctx.path)}`]
   if (ctx.env.DASHES_HOME) environment.push(`Environment=${systemdEnv('DASHES_HOME', ctx.env.DASHES_HOME)}`)
   return `[Unit]
@@ -183,8 +184,7 @@ async function install(home: string, options: ServiceOptions): Promise<Report> {
     const plist = plistPath(ctx)
     mkdirSync(dirname(plist), { recursive: true })
     writeFileSync(plist, launchdPlist(home, options), { mode: 0o600 })
-    await runCommand('launchctl', ['bootout', `gui/${ctx.uid}/${LABEL}`])
-    const start = await runCommand('launchctl', ['bootstrap', `gui/${ctx.uid}`, plist])
+    const start = await reload(ctx, plist)
     if (start.status !== 0) {
       const detail = firstLine(start.stderr || start.stdout)
       return { ok: false, lines: [`Could not start the service with launchd.${detail ? ` ${detail}` : ''}`] }
@@ -212,6 +212,18 @@ async function install(home: string, options: ServiceOptions): Promise<Report> {
   if (linger.status !== 0 || !linger.stdout.trim().endsWith('yes'))
     lines.push(`Dashes stops when you log out until lingering is on. Run: sudo loginctl enable-linger ${ctx.username}`)
   return { ok: true, lines }
+}
+
+/** launchd refuses to load a service while the old one is still stopping, which can take a while. */
+async function reload(ctx: Context, plist: string) {
+  await runCommand('launchctl', ['bootout', `gui/${ctx.uid}/${LABEL}`])
+  for (let attempt = 1; ; attempt++) {
+    const start = await runCommand('launchctl', ['bootstrap', `gui/${ctx.uid}`, plist])
+    if (start.status === 0 || attempt === 45) return start
+    const old = await runCommand('launchctl', ['print', `gui/${ctx.uid}/${LABEL}`])
+    if (old.status !== 0 && attempt > 3) return start
+    await sleep(2000)
+  }
 }
 
 async function remove(home: string, options: ServiceOptions): Promise<Report> {
@@ -275,7 +287,7 @@ export async function restartService(home: string, options: ServiceOptions = {})
   const ctx = context(home, options)
   if (ctx.platform === 'darwin') {
     if (!existsSync(plistPath(ctx))) return { installed: false, ok: true }
-    const result = await runCommand('launchctl', ['kickstart', '-k', `gui/${ctx.uid}/${LABEL}`])
+    const result = await reload(ctx, plistPath(ctx))
     return {
       installed: true,
       ok: result.status === 0,

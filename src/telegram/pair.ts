@@ -56,7 +56,7 @@ function extractMatchingIdentity(
   rawMessage: unknown,
   botUsername: string,
   expectedNonce: string,
-): PairingIdentity | undefined {
+): (PairingIdentity & { name: string }) | undefined {
   const parsed = telegramMessageSchema.safeParse(rawMessage)
   if (!parsed.success) {
     return undefined
@@ -87,16 +87,17 @@ function extractMatchingIdentity(
     return undefined
   }
 
-  return {
-    chatId: String(message.chat.id),
-    userId: String(message.from.id),
-  }
+  const { id, username, first_name, last_name } = message.from
+  const shown = [first_name, last_name, username && `(@${username})`].filter(Boolean).join(' ')
+  // Anyone can pick any name, so it must not be able to change what the terminal shows.
+  const name = shown.replace(/\p{C}/gu, '') || `user ${id}`
+  return { chatId: String(message.chat.id), userId: String(id), name }
 }
 
 export async function pairTelegram(
   token: string,
   showLink: (url: string) => void,
-  confirm: (identity: PairingIdentity) => Promise<boolean>,
+  confirm: (identity: PairingIdentity, name: string) => Promise<boolean>,
   signal: AbortSignal,
   options?: PairTelegramOptions,
 ): Promise<PairResult> {
@@ -214,10 +215,11 @@ export async function pairTelegram(
       }
       offset = update.update_id + 1
 
-      const identity = extractMatchingIdentity(update.message, bot.username, nonce)
-      if (identity === undefined) {
+      const found = extractMatchingIdentity(update.message, bot.username, nonce)
+      if (found === undefined) {
         continue
       }
+      const { name, ...identity } = found
 
       if (signal.aborted) {
         throw new TelegramPairingError('aborted', 'Pairing cancelled')
@@ -226,7 +228,7 @@ export async function pairTelegram(
         throw new TelegramPairingError('expired', 'Pairing link expired before confirmation')
       }
 
-      const approved = await confirm(identity)
+      const approved = await confirm(identity, name)
 
       if (signal.aborted) {
         throw new TelegramPairingError('aborted', 'Pairing cancelled')

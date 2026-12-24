@@ -25,6 +25,8 @@ export const telegramUserSchema = z.object({
   id: z.number().int(),
   is_bot: z.boolean().optional(),
   username: z.string().optional(),
+  first_name: z.string().optional(),
+  last_name: z.string().optional(),
 })
 
 export const telegramChatSchema = z.object({

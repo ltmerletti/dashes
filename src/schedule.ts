@@ -66,6 +66,11 @@ export function nextRun(schedule: Schedule, due: number, now: number, timezone: 
   throw new Error('Schedule has no days')
 }
 
+/** When the local day of `at` began, or one a number of days later. */
+export function startOfDay(at: number, timezone: string, later = 0): number {
+  return toInstant((Math.floor(wallClock(at, timezone) / DAY) + later) * DAY, timezone)
+}
+
 export function isQuiet(now: number, quiet: QuietHours | null, timezone: string): boolean {
   if (!quiet) return false
   const time = localTime(now, timezone).slice(-5)

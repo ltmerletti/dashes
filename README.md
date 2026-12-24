@@ -34,20 +34,26 @@ To chat in the terminal:
 node dist/cli.js chat
 ```
 
-To use Telegram, create a bot with @BotFather, then run these. `service install` keeps Dashes running in the background and starts it at boot. `health` checks on it.
+To use Telegram, open a chat with @BotFather there, send `/newbot` and pick a name. `pair` asks for the token you get and connects the bot to you. `service install` then keeps Dashes running in the background and starts it with the computer.
 
 ```sh
 node dist/cli.js pair
 node dist/cli.js service install
-node dist/cli.js health
 ```
 
 `node dist/cli.js demo` runs a scripted example without T3 or Docker.
 
-`node dist/cli.js backup [FOLDER]` saves the database, settings, Telegram pairing and Job files to `~/.local/state/dashes/backups` by default.
-Tokens and sign-ins are never included. `node dist/cli.js restore BACKUP` puts one back while Dashes is stopped, and moves the old state to a dated folder.
-Run `dashes login` and `dashes pair` again after a restore if sign-in or Telegram pairing is missing.
-`dashes run` makes one backup a day and keeps the last 7 daily and 4 weekly ones.
+These are for looking after it on the server:
+
+| Command | |
+| :--- | :--- |
+| `health` | Check that Dashes, Docker, T3 and disk space are fine |
+| `update` | Get the newest version and restart. If it doesn't build, the old one stays. |
+| `service status`, `service remove` | See or remove the background service |
+| `backup [FOLDER]` | Save the database, settings, pairing and job files. Sign-ins and tokens are left out. |
+| `restore BACKUP` | Put a backup back while Dashes is stopped. What it replaces is moved to a dated folder. |
+
+Dashes also makes a backup every day in `~/.local/state/dashes/backups` and keeps the last 7 days and 4 weeks.
 
 ## Commands
 
@@ -57,7 +63,7 @@ The commands are there for when you want an answer without waiting for the agent
 
 | Command | |
 | :--- | :--- |
-| `/status` | List jobs. `/status 3` shows job 3. |
+| `/status` | List jobs and what today has cost. `/status 3` shows job 3. |
 | `/pause 3`, `/resume 3`, `/stop 3` | Control a job |
 | `/retry`, `/skip` | Retry or drop something that got stuck |
 | `/help` | List the commands |
@@ -66,7 +72,7 @@ Two tasks run at once and the rest wait in a queue. What you ask for goes before
 
 You can send photos over Telegram, and jobs can send photos back, such as a picture of a listing. Dashes can't read voice messages, videos or other files yet, and says so if you send one.
 
-Quiet hours, the model and the time limit are set in `~/.local/state/dashes/config.json`.
+Quiet hours, the model, the time limit and the spending and request limits are set in `~/.local/state/dashes/config.json`.
 
 ## How it works
 
@@ -86,7 +92,11 @@ Messages, jobs, schedules and reports are stored in SQLite, so everything picks 
 
 Pi or OpenCode runs on the server, but a worker's shell commands run in its container. The container has that job's files and access to the public web. It can't reach the server's files, your local network or other jobs. It can upload anything it has, so don't put passwords in a task.
 
-There is no spending limit yet. That and other planned work is in the [roadmap](ROADMAP.md).
+You can set a limit in dollars a day, for everything and for any one job. Setup asks for both. At a limit, scheduled jobs wait until midnight and Dashes tells you which ones. Chat and anything you ask for right then still run, so the limit can be passed a little. Tell Dashes to change a limit whenever you like. On a subscription, the amounts are what it would have cost at list price. If nobody knows a model's price, it doesn't count towards a limit.
+
+If your model provider allows only so many requests, setup asks for that too, and Dashes keeps every agent within it. See [docs/t3.md](docs/t3.md#request-limits).
+
+Other planned work is in the [roadmap](ROADMAP.md).
 
 ## Development
 

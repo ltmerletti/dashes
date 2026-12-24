@@ -46,6 +46,6 @@ Findings from the 12-hour test on December 22 and 23, 2026 (35 Jobs, 370 finishe
 
 - [ ] Teach workers to mark a parser as unproven until it has seen a real example. The train job's Odakyu parser was written while there were no delays to look at.
 - [ ] Hand the list of sent items over when two Jobs are merged.
-- [ ] Show what a subscription such as OpenCode Go would have cost, or how much of it is used. Its runs show as $0 now.
+- [ ] Show how much of an OpenCode Go allowance is used. OpenCode's server knows, but its plugins cannot ask, and a second server on the same database would run unfinished sessions twice.
 - [ ] A review sent a Job back by mistake, and its note ("this is actually a text draft") was saved as a correction. Let the review drop a correction.
 - [ ] Voice messages. Dashes says it cannot hear them.

@@ -135,8 +135,7 @@ describe('backup and restore', () => {
     }
 
     const restored = await restore(home, basename(made.file))
-    expect(restored.message).toContain('dashes login')
-    expect(restored.message).toContain('dashes pair')
+    expect(restored.message).not.toContain('Run `dashes')
     expect(restored.message).not.toContain('—')
 
     expect(await readFile(join(home, 'config.json'), 'utf8')).toBe(configText)
@@ -151,11 +150,9 @@ describe('backup and restore', () => {
     old.close()
     await chmod(join(home, 'state.sqlite'), 0o600)
 
-    // The previous state, secrets included, is set aside rather than deleted.
-    expect(existsSync(join(home, 't3.json'))).toBe(false)
-    expect(existsSync(join(home, 'telegram.token'))).toBe(false)
-    expect(await readFile(join(restored.aside, 't3.json'), 'utf8')).toContain('T3-SECRET')
-    expect(await readFile(join(restored.aside, 'telegram.token'), 'utf8')).toBe('TELEGRAM-SECRET')
+    // The state it replaced is set aside, and sign-ins stay where they are.
+    expect(await readFile(join(home, 't3.json'), 'utf8')).toContain('T3-SECRET')
+    expect(await readFile(join(home, 'telegram.token'), 'utf8')).toBe('TELEGRAM-SECRET')
     expect(existsSync(join(restored.aside, 'workspaces/job-2.tar'))).toBe(true)
     expect(existsSync(defaultBackupFolder(home))).toBe(true)
 
@@ -275,7 +272,9 @@ describe('backup and restore', () => {
       chatId: '20',
       offset: 5,
     })
-    expect(existsSync(join(home, 'telegram.token'))).toBe(false)
+    // On the same machine you stay signed in.
+    expect(await readFile(join(home, 'telegram.token'), 'utf8')).toBe('SECRET-TELEGRAM')
+    expect(existsSync(join(home, 't3.json'))).toBe(true)
   })
 
   it('keeps the last 7 daily and 4 weekly automatic backups and removes unused files', async () => {
