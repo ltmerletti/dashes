@@ -19,7 +19,7 @@ const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const observed = { commands: 1, failedCommands: 0 }
 const result = { outcome: 'result', summary: 'Row 11 changed', evidence: '24 to 30', handoff: 'see rows.csv' }
-const quiet = { outcome: 'quiet', summary: 'No change', evidence: 'Same 3 rows' }
+const quiet = { outcome: 'quiet', summary: 'No change', evidence: 'Same 3 rows', closest: 'Any changed row. None did' }
 
 type Context = Record<string, any>
 type Reply = string | Partial<TurnResult> | void
@@ -689,6 +689,8 @@ describe('reports', () => {
         await call('finish', { ...result, summary: 'Draft' })
         await call('finish', { ...result, summary: 'Final' })
         await expect(call('finish', { outcome: 'quiet', summary: 'x' })).rejects.toThrow('needs evidence')
+        // Without the rule in the report, nobody can tell that it is a bad one.
+        await expect(call('finish', { outcome: 'quiet', summary: 'x', evidence: 'y' })).rejects.toThrow('needs closest')
         return 'Bye'
       },
     })
@@ -956,6 +958,84 @@ describe('quality of the work', () => {
     await advance(HOUR)
     expect(count('review')).toBe(2)
     expect(sent).toHaveLength(1)
+  })
+
+  it('looks at one quiet run a day, so a wrong rule does not stay quiet forever', async () => {
+    const near = { outcome: 'quiet', summary: 'No rain', evidence: 'Read 12 hours', closest: '50% or more. 42% at 3 PM' }
+    const fixes: unknown[] = []
+    const { ask, advance, sent, count, turns } = setup({
+      owner: every('1h'),
+      worker: ({ call, context }) => {
+        fixes.push(context.fix)
+        return finish(call, context.fix ? { outcome: 'result', summary: '42% at 3 PM' } : near)
+      },
+      review: async ({ call, context }) => {
+        if (context.quietRuns === undefined) return `Found: ${context.report.summary}`
+        await call('send_back', { fix: 'They asked about any real chance of rain. Use 30%.' })
+        return 'It might rain, more in a moment'
+      },
+    })
+    await ask('tell me if it might rain')
+    for (let i = 0; i < 23; i++) await advance(HOUR)
+    expect(count('review')).toBe(1)
+    await advance(HOUR)
+    const look = turns.findLast(({ kind, context }) => kind === 'review' && context.quietRuns !== undefined)!
+    expect(look.context).toMatchObject({ quietRuns: 23, report: { closest: near.closest } })
+    expect(fixes.filter(Boolean)).toEqual(['They asked about any real chance of rain. Use 30%.'])
+    // Nobody is waiting, so they hear about it once, when the work is right.
+    expect(sent.slice(1)).toEqual(['Found: No rain', 'Found: 42% at 3 PM'])
+  })
+
+  it('keeps what a review corrected for every later run', async () => {
+    const { ask, advance, turns, db } = setup({
+      owner: every('1h'),
+      worker: ({ call, context }) => finish(call, context.fix ? result : quiet),
+      review: async ({ call, context }) => {
+        if (context.report.outcome !== 'quiet') return 'Found it'
+        await call('send_back', { fix: `Rule ${turns.length}` })
+      },
+    })
+    const runs = () => turns.filter(({ kind }) => kind === 'worker').map(({ context }) => context)
+    await ask('tell me if it might rain')
+    // The run that puts it right has it as its fix, so it is not listed twice.
+    expect(runs()[1]).toMatchObject({ fix: 'Rule 3' })
+    expect(runs()[1].corrections).toBeUndefined()
+    await advance(HOUR)
+    expect(runs()[2]).toMatchObject({ corrections: [{ at: 'Mon 2026-01-05T10:00', text: 'Rule 3' }] })
+    expect(runs()[2].fix).toBeUndefined()
+    for (let day = 0; day < 6; day++) await advance(24 * HOUR)
+    // Only the latest few, and the review sees them too.
+    expect(db.job(1)!.corrections).toHaveLength(5)
+    const look = turns.findLast(({ kind }) => kind === 'review')!
+    expect(look.context.corrections).toHaveLength(5)
+  })
+
+  it('looks at the next quiet run if a review never finished', async () => {
+    let broken = false
+    const { ask, advance, count, sent } = setup(
+      {
+        owner: every('1h'),
+        worker: ({ call }) => finish(call, quiet),
+        review: async ({ call, context }) => {
+          if (broken) throw ended
+          if (!context.lastTold) return 'First check done'
+          await call('stay_quiet', {})
+        },
+      },
+      { retryDelaysMs: [] },
+    )
+    await ask('repeat')
+    broken = true
+    await advance(24 * HOUR)
+    expect(count('review')).toBe(2)
+    await advance(HOUR)
+    expect(count('review')).toBe(3)
+    broken = false
+    await advance(HOUR)
+    expect(count('review')).toBe(4)
+    await advance(HOUR)
+    expect(count('review')).toBe(4)
+    expect(sent.slice(1)).toEqual(['First check done'])
   })
 
   it('only sends work back while reviewing it', async () => {
