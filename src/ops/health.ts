@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statfsSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { settings, type Settings } from '../config.js'
 import type { Store } from '../store.js'
 import { runCommand } from './commands.js'
@@ -42,6 +43,18 @@ function read<T>(home: string, sql: string, ...args: string[]) {
 export function lastBeat(home: string) {
   const at = Number(read<{ value: string }>(home, 'SELECT value FROM settings WHERE key=?', HEARTBEAT_KEY)?.value)
   return at > 0 ? at : undefined
+}
+
+/** Waits until Dashes shows that it is up, for at most `patience` ms. */
+export async function comesUp(home: string, since: number, patience = 60_000) {
+  for (const end = Date.now() + patience; ; await sleep(500)) {
+    try {
+      if ((lastBeat(home) ?? 0) >= since) return true
+    } catch {
+      // The database is not there yet, or busy.
+    }
+    if (Date.now() >= end) return false
+  }
 }
 
 function isAlive(pid: number) {

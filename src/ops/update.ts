@@ -1,8 +1,7 @@
 import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { health, lastBeat, type HealthOptions } from './health.js'
+import { comesUp, health, type HealthOptions } from './health.js'
 import { runCommand } from './commands.js'
 import { restartService, type Report, type ServiceOptions } from './service.js'
 
@@ -12,8 +11,6 @@ const DEFAULT_BROWSER = 'dashes-browser:dev'
 
 export interface UpdateOptions extends HealthOptions, ServiceOptions {
   root?: string
-  /** How long a restarted service gets to come up. */
-  startMs?: number
 }
 
 function lastLine(text: string) {
@@ -63,17 +60,6 @@ async function build(root: string, nodePath: string) {
   }
   if (hadDist) rmSync(backup, { recursive: true, force: true })
   return true
-}
-
-async function started(home: string, since: number, patience: number) {
-  for (const end = Date.now() + patience; ; await sleep(500)) {
-    try {
-      if ((lastBeat(home) ?? 0) >= since) return true
-    } catch {
-      // The database is not there yet, or busy.
-    }
-    if (Date.now() >= end) return false
-  }
 }
 
 /** Pulls, installs, builds and restarts Dashes, or puts the old commit back. */
@@ -144,7 +130,7 @@ export async function update(home: string, options: UpdateOptions = {}): Promise
   let ok = true
   if (restarted.installed) {
     if (restarted.ok) {
-      const up = await started(home, before, options.startMs ?? 90_000)
+      const up = await comesUp(home, before, options.startMs)
       ok = up
       lines.push(up ? 'Restarted the Dashes service.' : 'Restarted the Dashes service, but it has not come up yet.')
     } else {
