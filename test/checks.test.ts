@@ -123,6 +123,26 @@ const once = (then: unknown = quiet) => {
 }
 
 describe('a quick check', () => {
+  it('goes on at a spending limit, and what it finds waits for the next day', async () => {
+    let output = nothing
+    const s = setup({ worker: once(news), check: () => output }, { spendingLimits: { perDay: 1, perJob: null } })
+    await s.ask('watch')
+    s.db.exec("UPDATE turns SET cost=2 WHERE kind='worker'")
+    await s.advance(5 * MINUTE)
+    await s.advance(5 * MINUTE)
+    expect(s.checks).toHaveBeenCalledTimes(2)
+    expect(s.sent.join()).not.toContain('limit')
+
+    output = prints('Row 12')
+    await s.advance(5 * MINUTE)
+    expect(s.runs()).toHaveLength(1)
+    expect(s.sent.at(-1)).toContain('until midnight')
+    output = nothing
+    await s.advance(14 * HOUR)
+    expect(s.runs()).toHaveLength(2)
+    expect(s.runs()[1]!.context.found).toBe('Row 12')
+  })
+
   it('takes the place of the agent until it prints something', async () => {
     let output = nothing
     const s = setup({

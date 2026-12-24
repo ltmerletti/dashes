@@ -1,7 +1,8 @@
 import { join } from 'node:path'
 import { startBackups } from './backup.js'
 import type { Channel } from './contracts.js'
-import type { Settings } from './config.js'
+import { readPrivate, replacePrivate, settings, type Settings } from './config.js'
+import { startGate } from './gate.js'
 import { Coordinator, type CoordinatorOptions } from './coordinator.js'
 import { startHeartbeat } from './ops/health.js'
 import { leadTools, mainTools, workerTools } from './protocol.js'
@@ -115,20 +116,27 @@ export function createService(
     helpers: config.helperProjects.length > 0,
     timezone: config.timezone,
     quietHours: config.quietHours,
+    spendingLimits: config.spendingLimits,
+    saveSpendingLimits(spendingLimits) {
+      // Read again, because the owner may have edited the file since the start.
+      const now = settings.parse(JSON.parse(readPrivate(home, 'config.json')))
+      replacePrivate(home, 'config.json', JSON.stringify({ ...now, spendingLimits }, null, 2) + '\n')
+    },
     turnTimeoutMs: sandbox.minutes * 60_000,
     ...options,
   })
   return {
     app,
     async serve(firstOffset, signal) {
-      const stopBeat = startHeartbeat(store)
       const stopped = new AbortController()
       const both = AbortSignal.any([signal, stopped.signal])
       await workspace.sweep()
+      const closeGate = await startGate(home, config.requestLimits)
       await runtime.start()
       await t3.settleWorkers([...slots, ...config.helperProjects].map(({ projectId }) => projectId), signal)
       const backups =
         options.channelName === 'telegram' ? startBackups(home, (text) => app.notice(text)) : undefined
+      const stopBeat = startHeartbeat(store)
       try {
         const clock = setInterval(() => {
           try {
@@ -150,6 +158,7 @@ export function createService(
         stopBeat()
         await app.stop(new T3Detach())
         await runtime.stop()
+        await closeGate()
       }
     },
   }

@@ -1,33 +1,54 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync } from 'node:fs'
 import type { ToolSpec } from '../contracts.js'
 import { leadTools, mainTools, workerTools } from '../protocol.js'
 import { claimBinding } from '../sandbox/bindings.js'
-import { costsFolder } from '../sandbox/cost.js'
+import { gateAddress } from '../gate.js'
+import { costsFolder, recordUsage } from '../sandbox/cost.js'
 import type { Picture } from '../picture.js'
 import { callTool } from '../sandbox/tool-socket.js'
 import { callWorkspaceTool, workspaceSpecs, workspaceTools } from '../workspace/pi-extension.js'
+
+interface Tokens {
+  input: number
+  output: number
+  reasoning: number
+  cache: { read: number; write: number }
+}
+/** What a session has used since it began. */
+interface Total {
+  cost: number
+  tokens: Tokens
+}
+interface ModelRef {
+  id: string
+  providerID: string
+}
 
 /** The parts of OpenCode 2's plugin API used here. The file is called `server` because OpenCode looks for that name. */
 interface Host {
   options: { home?: unknown }
   location: { directory: string }
   session: {
-    get(input: { sessionID: string }): Promise<{ permissions?: { action: string; effect: string }[] }>
+    get(input: { sessionID: string }): Promise<Partial<Total> & { permissions?: { action: string; effect: string }[] }>
     hook(
       name: 'context',
       callback: (event: {
         sessionID: string
+        model: ModelRef
         system: { type: 'text'; text: string }[]
         tools: Record<string, unknown>
       }) => Promise<void>,
+    ): Promise<unknown>
+    hook(
+      name: 'model.request',
+      callback: (event: { sessionID: string; model: ModelRef; baseURL?: string }) => Promise<void>,
     ): Promise<unknown>
   }
   event: {
     subscribe(options: {
       types: ['session.usage.updated']
       signal: AbortSignal
-    }): AsyncIterable<{ data: { sessionID: string; cost: number } }>
+    }): AsyncIterable<{ data: Total & { sessionID: string } }>
   }
   tool: {
     transform(
@@ -62,6 +83,20 @@ const SYSTEM =
 
 const specs = new Map([...mainTools, ...workerTools, ...leadTools, ...workspaceSpecs].map((spec) => [spec.name, spec]))
 
+/** What was used between two totals. OpenCode counts reasoning apart from output, and both cost the same. */
+function between(before: Total, after: Total) {
+  const grown = (read: (total: Total) => number) => Math.max(0, read(after) - read(before))
+  return {
+    cost: grown(({ cost }) => cost),
+    tokens: {
+      input: grown(({ tokens }) => tokens.input),
+      output: grown(({ tokens }) => tokens.output + tokens.reasoning),
+      cacheRead: grown(({ tokens }) => tokens.cache.read),
+      cacheWrite: grown(({ tokens }) => tokens.cache.write),
+    },
+  }
+}
+
 /**
  * Gives each T3 thread its Dashes tools and nothing else. The launcher's policy already stops OpenCode's
  * own tools. This also keeps them, and T3's, out of what the model sees.
@@ -72,9 +107,15 @@ export default {
     const { home } = options
     if (typeof home !== 'string') throw new Error('The Dashes plugin needs its home folder')
 
-    const mine = new Set<string>()
+    const totals = new Map<string, Total>()
+    const models = new Map<string, string>()
+    const mainSessions = new Set<string>()
     const profile = async (sessionID: string) => {
-      const { permissions = [] } = await session.get({ sessionID })
+      const {
+        permissions = [],
+        cost = 0,
+        tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      } = await session.get({ sessionID })
       // Titles and other small texts run in sessions without this rule, and get no tools.
       const own = permissions.findLast(
         ({ action, effect }) => effect === 'allow' && /^t3-code-[0-9a-f]{16}_\*$/.test(action),
@@ -82,7 +123,9 @@ export default {
       if (!own) throw new Error('This session is not a T3 thread')
       const thread = own.action.slice(0, -2)
       const bound = claimBinding(home, location.directory, thread)
-      mine.add(sessionID)
+      // What it used before this server started was counted then.
+      if (!totals.has(sessionID)) totals.set(sessionID, { cost, tokens })
+      if (bound.role === 'main') mainSessions.add(sessionID)
       const names = bound.tools.map(({ name }) => name)
       return { thread, bound, names: new Set(bound.role === 'worker' ? [...names, ...workspaceTools] : names) }
     }
@@ -115,17 +158,29 @@ export default {
         () => undefined,
       )
       for (const name of Object.keys(event.tools)) if (!names?.has(name)) delete event.tools[name]
+      models.set(event.sessionID, `${event.model.providerID}/${event.model.id}`)
       if (names) event.system = [{ type: 'text', text: SYSTEM }]
     })
 
-    // Only the server knows what a session has cost, so note it down for Dashes.
+    // Every request of a session passes here, compaction and titles too.
+    await session.hook('model.request', async (event) => {
+      event.baseURL = gateAddress(home, event.model.providerID, mainSessions.has(event.sessionID)) ?? event.baseURL
+    })
+
+    // Only the server knows what a session has used, so note it down for Dashes.
     const over = new AbortController()
     mkdirSync(costsFolder(home), { recursive: true, mode: 0o700 })
     void (async () => {
       for await (const { data } of events.subscribe({ types: ['session.usage.updated'], signal: over.signal })) {
-        if (!mine.has(data.sessionID)) continue
-        const record = JSON.stringify({ folder: location.directory, cost: data.cost })
-        writeFileSync(join(costsFolder(home), `${data.sessionID}.json`), record, { mode: 0o600 })
+        const before = totals.get(data.sessionID)
+        if (!before) continue
+        totals.set(data.sessionID, data)
+        recordUsage(home, data.sessionID, {
+          at: Date.now(),
+          folder: location.directory,
+          model: models.get(data.sessionID),
+          ...between(before, data),
+        })
       }
     })().catch(() => undefined)
     return () => over.abort()

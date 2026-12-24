@@ -98,10 +98,54 @@ async function login(home: string, endpoint: string, signal: AbortSignal) {
 
 const NAMES = { pi: 'Pi', opencode: 'OpenCode' }
 
+function earlierSettings(home: string) {
+  if (!existsSync(join(home, 'config.json'))) return undefined
+  return settings.safeParse(JSON.parse(readPrivate(home, 'config.json'))).data
+}
+
+/** Null for none. */
+async function askNumber(question: string, fallback: number | null, valid: z.ZodType<number>) {
+  for (;;) {
+    const answer = (await ask(question, { fallback: String(fallback ?? 'none') })).replace(/^\$/, '')
+    if (answer.toLowerCase() === 'none') return null
+    const number = valid.safeParse(Number(answer))
+    if (number.success) return number.data
+    console.log('Write a number like 5, or none.')
+  }
+}
+
+async function askSpendingLimits(home: string) {
+  const { perDay, perJob } = earlierSettings(home)?.spendingLimits ?? { perDay: 5, perJob: 2 }
+  const amount = z.number().positive().max(100_000)
+  return {
+    perDay: await askNumber('How many dollars may Dashes spend a day before scheduled jobs wait? "none" for no limit:', perDay, amount),
+    perJob: await askNumber('And any one job?', perJob, amount),
+  }
+}
+
+/** Some providers, such as a university, allow only so many requests. */
+async function askRequestLimits(home: string, agent: keyof typeof NAMES, model: string) {
+  const provider = model.split('/')[0]
+  const { [provider]: before, ...others } = earlierSettings(home)?.requestLimits ?? {}
+  const count = z.int().positive()
+  const perMinute = await askNumber(`How many requests a minute does ${provider} allow?`, before?.perMinute ?? null, count)
+  const atOnce = await askNumber('And how many at the same time?', before?.atOnce ?? null, count)
+  if (perMinute === null && atOnce === null) return others
+  for (;;) {
+    const field = agent === 'pi' ? 'baseUrl in ~/.pi/agent/models.json' : 'baseURL in your OpenCode settings'
+    const url = await ask(`What is the address of ${provider}? It is the ${field}:`, { fallback: before?.url })
+    const limits = settings.shape.requestLimits.safeParse({
+      ...others,
+      [provider]: { url, perMinute: perMinute ?? undefined, atOnce: atOnce ?? undefined },
+    })
+    if (limits.success) return limits.data
+    console.log('Write it like https://example.edu/v1.')
+  }
+}
+
 /** News that comes up in these hours waits for the end of them. */
 async function askQuietHours(home: string) {
-  const file = join(home, 'config.json')
-  const before = existsSync(file) ? settings.safeParse(JSON.parse(readPrivate(home, 'config.json'))).data : undefined
+  const before = earlierSettings(home)
   const now = before ? before.quietHours : { start: '00:00', end: '08:00' }
   for (;;) {
     const answer = await ask('When should news wait until later, such as at night? "none" for never:', {
@@ -130,6 +174,7 @@ async function setup(home: string, signal: AbortSignal) {
       agentBinary: await ask(`Full path to ${NAMES[agent]}:`, { fallback: findOnPath(agent) }),
       timezone: await ask('Your timezone:', { fallback: Intl.DateTimeFormat().resolvedOptions().timeZone }),
       quietHours: await askQuietHours(home),
+      spendingLimits: await askSpendingLimits(home),
       async chooseProvider(launcher, sessions, list) {
         if (agent === 'opencode') {
           console.log('\nDashes keeps its OpenCode sessions apart from yours, so sign in for it once.')
@@ -146,7 +191,7 @@ async function setup(home: string, signal: AbortSignal) {
         if (!found.length) throw new Usage('T3 lists no working entries for that. Check the new one, then run setup again.')
         const provider = await pick('Which entry did you just add?', found, ({ name }) => name)
         const model = await pick('Which model should Dashes use?', provider.models, (name) => name)
-        return { provider: provider.id, model }
+        return { provider: provider.id, model, requestLimits: await askRequestLimits(home, agent, model) }
       },
     },
     signal,
@@ -252,12 +297,12 @@ async function main([command, ...rest]: string[]) {
   try {
     if (command === 'setup') return await setup(home, shutdown.signal)
     if (command === 'pair') {
-      const token = await ask('Telegram bot token from @BotFather:', { hidden: true })
+      console.log('If you have no bot yet, open a chat with @BotFather in Telegram, send /newbot and pick a name.')
+      const token = await ask('The token @BotFather gave you:', { hidden: true })
       const identity = await pairTelegram(
         token,
         (url) => console.log(`\nOpen this link on your phone and press Start:\n\n${url}\n`),
-        async (owner) =>
-          (await ask(`Pair with Telegram user ${owner.userId}? Type yes:`)) === 'yes',
+        async (_, name) => (await ask(`Is ${name} you? Type yes:`)).toLowerCase() === 'yes',
         shutdown.signal,
       )
       replacePrivate(home, 'telegram.token', token)
@@ -266,6 +311,9 @@ async function main([command, ...rest]: string[]) {
       const store = new Store(join(home, 'state.sqlite'))
       store.setOffset('offset:telegram', identity.offset, Date.now())
       store.close()
+      await new TelegramChannel({ ...identity, token })
+        .send("We're connected. Text me what you need.", AbortSignal.timeout(15_000))
+        .catch(() => undefined)
       return console.log('Paired. Telegram can read bot chats, so keep anything sensitive out of them.')
     }
     if (command === 'restore') return console.log((await restore(home, rest[0])).message)

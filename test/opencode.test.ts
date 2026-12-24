@@ -83,6 +83,8 @@ test.runIf(!!process.env.DASHES_OPENCODE_BINARY)(
   60_000,
 )
 
+const tokens = (input: number, output = 0) => ({ input, output, reasoning: output, cache: { read: input, write: 0 } })
+
 /** Loads the plugin into a stand-in for OpenCode where the listed sessions belong to T3 threads. */
 async function load(sessions: Record<string, string>) {
   const tools = new Map<string, any>([['shell', { id: 'shell' }]])
@@ -93,6 +95,8 @@ async function load(sessions: Record<string, string>) {
     location: { directory: join(home, 'slot') },
     session: {
       get: async ({ sessionID }) => ({
+        cost: 1,
+        tokens: tokens(1000),
         permissions: [
           { action: '*', effect: 'allow' },
           { action: 't3-code-*', effect: 'deny' },
@@ -117,7 +121,7 @@ async function load(sessions: Record<string, string>) {
     },
   })
   const context = async (sessionID: string) => {
-    const event = { sessionID, system: [], tools: Object.fromEntries([...tools.keys(), 't3-code-x_task'].map((n) => [n, {}])) }
+    const event = { sessionID, model: { providerID: 'opencode-go', id: 'hy4-flash' }, system: [], tools: Object.fromEntries([...tools.keys(), 't3-code-x_task'].map((n) => [n, {}])) }
     await hooks.context(event)
     return Object.keys(event.tools)
   }
@@ -165,18 +169,29 @@ test('a session sees and runs only the tools of the run open in its folder', asy
   await close()
 })
 
-test('a run costs what OpenCode says its session cost, and other sessions do not count', async () => {
+test('a run costs what its own session used, by the list price if OpenCode counts nothing', async () => {
   const slot = join(home, 'slot')
   const sockets = { toolSocket: '/tmp/t.sock', workspaceSocket: '/tmp/w.sock' }
   publishBinding(home, slot, { role: 'worker', tools: workerTools, ...sockets })
   const { context } = await load({ mine: 'thread-1' })
   await context('mine')
   const start = Date.now() - 1000
-  expect(await sessionCost(home, slot, start)).toBeUndefined()
-  usage.emit('data', { sessionID: 'mine', cost: 0.01 })
-  usage.emit('data', { sessionID: 'someone-else', cost: 5 })
-  usage.emit('data', { sessionID: 'mine', cost: 0.03 })
-  await vi.waitFor(async () => expect(await sessionCost(home, slot, start)).toBe(0.03))
-  expect(await sessionCost(home, join(home, 'other'), start)).toBeUndefined()
-  expect(await sessionCost(home, slot, Date.now() + 60_000)).toBeUndefined()
+  const asked: unknown[] = []
+  const list = {
+    cost: async (...call: unknown[]) => {
+      asked.push(call)
+      return 0.5
+    },
+  }
+  const cost = (folder = slot, since = start) => sessionCost(home, folder, since, list)
+  expect(await cost()).toBeUndefined()
+  // The session had used $1 and 1000 tokens before this server started.
+  usage.emit('data', { sessionID: 'mine', cost: 1.25, tokens: tokens(1500) })
+  usage.emit('data', { sessionID: 'someone-else', cost: 5, tokens: tokens(9) })
+  await vi.waitFor(async () => expect(await cost()).toEqual({ dollars: 0.25, listPrice: false, unknown: false }))
+  usage.emit('data', { sessionID: 'mine', cost: 1.25, tokens: tokens(1700, 10) })
+  await vi.waitFor(async () => expect(await cost()).toEqual({ dollars: 0.75, listPrice: true, unknown: false }))
+  expect(asked[0]).toEqual(['opencode-go/hy4-flash', { input: 200, output: 20, cacheRead: 200, cacheWrite: 0 }])
+  expect(await cost(join(home, 'other'))).toBeUndefined()
+  expect(await cost(slot, Date.now() + 60_000)).toBeUndefined()
 })

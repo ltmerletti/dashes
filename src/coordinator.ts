@@ -32,10 +32,17 @@ import {
   nextRun,
   parseEvery,
   parseLocal,
+  startOfDay,
   type QuietHours,
   type Schedule,
 } from './schedule.js'
 import { NEVER, Store, type Delivery, type Job, type Turn } from './store.js'
+
+/** In dollars a day. Null for no limit. */
+export interface SpendingLimits {
+  perDay: number | null
+  perJob: number | null
+}
 
 export interface CoordinatorOptions {
   now?: () => number
@@ -57,6 +64,9 @@ export interface CoordinatorOptions {
   helpers?: boolean
   /** Main turns before the conversation moves to a new thread. */
   maxMainTurns?: number
+  spendingLimits?: SpendingLimits
+  /** Keeps limits the owner changed for the next start. */
+  saveSpendingLimits?: (limits: SpendingLimits) => void
   /** Each channel numbers its own updates. */
   channelName?: string
 }
@@ -69,6 +79,7 @@ interface Failure {
   threadId?: string
   runId?: string
   cost?: number
+  listPrice?: boolean
 }
 interface Action {
   call: string
@@ -133,6 +144,7 @@ const help = [
 ].join('\n')
 
 const nameOf = (job: Job) => job.name ?? clip(job.objective.replace(/\s+/g, ' '), 80)
+const list = new Intl.ListFormat('en-US')
 const characters = new Intl.Segmenter()
 /** The last place at or before `at` that is not inside a character, since an emoji can be many units long. */
 const whole = (text: string, at: number) => characters.segment(text).containing(at)?.index || at
@@ -154,11 +166,14 @@ function split(text: string): string[] {
   return rest ? [...parts, rest] : parts
 }
 
+const dollars = (amount: number) => `$${amount.toFixed(amount > 0 && amount < 0.1 ? 3 : 2)}`
+const LIST = ' at list price, which a subscription covers'
+
 const LOST = 'One of my messages may not have reached you. Want me to send it again?'
 
 function classify(error: unknown): Failure {
   const { code, submission, threadId, runId } = (error ?? {}) as Partial<Record<string, string>>
-  const { cost } = (error ?? {}) as { cost?: number }
+  const { cost, listPrice } = (error ?? {}) as Failure
   const status =
     code === 'needs_input'
       ? 'needs_input'
@@ -177,7 +192,7 @@ function classify(error: unknown): Failure {
           : code === 'timeout'
             ? 'it ran out of time'
           : "the run couldn't start"
-  return { status, reason, code, threadId, runId, cost }
+  return { status, reason, code, threadId, runId, cost, listPrice }
 }
 
 export class Coordinator {
@@ -204,6 +219,8 @@ export class Coordinator {
   private readonly helpers: boolean
   private readonly maxMainTurns: number
   private readonly offsetKey: string
+  private limits: SpendingLimits
+  private readonly saveLimits: (limits: SpendingLimits) => void
 
   constructor(
     readonly store: Store,
@@ -222,6 +239,8 @@ export class Coordinator {
     this.turnTimeoutMs = options.turnTimeoutMs ?? 60 * 60_000
     this.helpers = options.helpers ?? false
     this.maxMainTurns = options.maxMainTurns ?? 40
+    this.limits = options.spendingLimits ?? { perDay: null, perJob: null }
+    this.saveLimits = options.saveSpendingLimits ?? (() => undefined)
     this.offsetKey = options.channelName ? `offset:${options.channelName}` : 'offset'
     this.checks = new Checks(store, this.now, this.timezone, this.minIntervalSeconds)
     localTime(0, this.timezone) // Fail now rather than on the first message if the name is wrong.
@@ -358,16 +377,22 @@ export class Coordinator {
     }
     if (action === 'resume' && job.state === 'paused') {
       db.exec(
-        "UPDATE jobs SET state='active',failures=0,due=? WHERE id=?",
+        "UPDATE jobs SET state='active',failures=0,due=?,wanted=? WHERE id=?",
         job.schedule ? this.firstRun(job.schedule, job.reminder) : job.due,
+        Number(!!job.schedule && 'every' in job.schedule) || job.wanted,
         id,
       )
       this.checks.resume(db.job(id)!)
       return `#${id} is back on. ${this.nextUp(db.job(id)!)}`
     }
     if (action === 'run_now' && job.state === 'active' && job.schedule) {
-      if (this.liveRun(id)) return `#${id} is already running.`
-      db.exec('UPDATE jobs SET retry_at=? WHERE id=?', now, id)
+      const live = this.liveRun(id)
+      if (live) {
+        // It may only be in line, where a limit could hold it.
+        if (live === 'queued') db.exec('UPDATE jobs SET wanted=1 WHERE id=?', id)
+        return `#${id} is already running.`
+      }
+      db.exec('UPDATE jobs SET retry_at=?,wanted=1 WHERE id=?', now, id)
       return job.reminder ? `Sending #${id} now.` : `Running #${id} now.`
     }
     if (action === 'stop' && (job.state === 'active' || job.state === 'paused')) {
@@ -447,7 +472,7 @@ export class Coordinator {
       // The check will not print it again, and the work on it was not good enough.
       const found = this.reviewed(turn).found
       if (found && !asked) this.store.exec('UPDATE jobs SET found=? WHERE id=?', addFound(found, job.found ?? ''), job.id)
-      this.rerun(job)
+      this.rerun(job, this.awaited(turn))
     })
   }
 
@@ -460,12 +485,13 @@ export class Coordinator {
     return this.store.one<Turn & { output: string }>('SELECT * FROM turns WHERE id=?', review.report)!
   }
 
-  private rerun(job: Job): string {
+  private rerun(job: Job, wanted = true): string {
     const failures = job.state === 'failed' ? 0 : job.failures
     this.store.exec(
-      "UPDATE jobs SET state='active',retry_at=?,failures=? WHERE id=?",
+      "UPDATE jobs SET state='active',retry_at=?,failures=?,wanted=? WHERE id=?",
       this.now(),
       failures,
+      Number(wanted || job.wanted),
       job.id,
     )
     return `Trying #${job.id} again.`
@@ -652,13 +678,27 @@ export class Coordinator {
         const all = JSON.stringify([...new Set([...job.tools, ...(tools ?? [])])])
         // If it is busy, this waits until that run is done.
         db.exec(
-          "UPDATE jobs SET state='active',tools=?,asked=?,retry_at=?,failures=0 WHERE id=?",
+          "UPDATE jobs SET state='active',tools=?,asked=?,retry_at=?,failures=0,wanted=? WHERE id=?",
           all,
           asked,
           at ?? this.now(),
+          Number(at === undefined),
           id,
         )
         return this.started(id, at)
+      }
+      case 'set_spending_limit': {
+        const { for: scope, dollars: limit } = call.args
+        const key = scope === 'everything' ? 'perDay' : 'perJob'
+        const was = this.limits[key]
+        const limits = { ...this.limits, [key]: limit }
+        this.saveLimits(limits)
+        this.limits = limits
+        // Whatever was said about the old limit may not hold for this one.
+        db.exec("DELETE FROM settings WHERE key LIKE 'spending:%'")
+        const say = (amount: number | null) => (amount === null ? 'no limit' : `${dollars(amount)} a day`)
+        const note = `The limit for ${scope} is now ${say(limit)}. It was ${say(was)}.`
+        return { receipt: `${note} Tell the owner both.`, note }
       }
       default:
         throw new Refusal(`${call.name} does not change anything.`)
@@ -673,7 +713,7 @@ export class Coordinator {
     if (n >= this.maxJobs)
       throw new Refusal(`There are already ${n} open Jobs, which is the limit. One has to be stopped first.`)
     const { lastInsertRowid } = db.exec(
-      "INSERT INTO jobs(name,objective,tools,state,schedule,check_every,urgent,reminder,due) VALUES (?,?,?,'active',?,?,?,?,?)",
+      "INSERT INTO jobs(name,objective,tools,state,schedule,check_every,urgent,reminder,due,wanted) VALUES (?,?,?,'active',?,?,?,?,?,?)",
       name,
       task,
       JSON.stringify(tools),
@@ -682,6 +722,7 @@ export class Coordinator {
       Number(!!urgent),
       Number(!!reminder),
       due,
+      Number(due <= this.now()),
     )
     return Number(lastInsertRowid)
   }
@@ -783,8 +824,10 @@ export class Coordinator {
     if (live === 'uncertain' || live === 'needs_input')
       return 'stuck, waiting to hear whether to run it again'
     if (this.checking.has(job.id)) return 'checking now'
-    const check = this.checks.of(job.id)
-    const next = job.retry_at ?? (check && !this.checks.needsAgent(job, 0) ? check.due : job.due)
+    const check = this.checkedBy(job)
+    const next = job.retry_at ?? (check ? check.due : job.due)
+    if (!check && (live || next < this.tomorrow()) && this.held(job))
+      return 'waiting until midnight, because of a spending limit'
     const when = live || next <= this.now() ? 'soon' : friendlyTime(next, this.now(), this.timezone)
     return `${this.failing(job) ? 'failing, tries again' : job.failures ? 'hit a problem, tries again' : 'runs next'} ${when}`
   }
@@ -801,10 +844,16 @@ export class Coordinator {
     if (id) {
       const worked = this.lastSuccess(id)
       if (worked) lines.push(`Last worked ${friendlyTime(worked, this.now(), this.timezone)}.`)
+      const cost = this.costOf(id)
+      if (cost.dollars) lines.push(`It has cost ${dollars(cost.dollars)} so far${cost.listPrice ? LIST : ''}.`)
     } else {
       if (this.chatStuck()) lines.unshift("I'm stuck on an earlier message. Want me to try it again?")
       const { n } = db.one<{ n: number }>("SELECT count(*) AS n FROM outbox WHERE status='uncertain'")!
       if (n) lines.push(`${n} of my messages may not have reached you. Say "send again" if you want them.`)
+      const spent = this.spentToday()
+      const { perDay } = this.limits
+      if (spent.dollars || perDay)
+        lines.push(`Today cost ${dollars(spent.dollars)}${perDay ? ` of ${dollars(perDay)}` : ''} so far${spent.listPrice ? LIST : ''}.`)
     }
     return lines.join('\n') || 'Nothing on my plate. Text me what you need.'
   }
@@ -897,6 +946,7 @@ export class Coordinator {
       now,
       now,
     )
+    const waits: Job[] = []
     for (const job of due) {
       if (this.checking.has(job.id)) {
         // What the owner asked for does not wait for a check. Without its files saved, the check runs again later.
@@ -911,6 +961,11 @@ export class Coordinator {
         db.exec('UPDATE jobs SET due=? WHERE id=?', next, job.id)
         continue
       }
+      if (this.held(job)) {
+        // Only its full run waits, and the check goes on, so there is nothing to tell.
+        if (!this.checkedBy(job)) waits.push(job)
+        continue
+      }
       db.exec('UPDATE jobs SET due=?,retry_at=NULL WHERE id=?', next, job.id)
       if (job.reminder) {
         this.remind(job)
@@ -920,6 +975,78 @@ export class Coordinator {
       const begun = db.one("SELECT 1 FROM turns WHERE job=? AND kind='worker' AND status='done'", job.id)
       db.queue('worker', begun && job.asked ? job.asked : '', { job })
     }
+    this.tellWaiting(waits)
+  }
+
+  private tomorrow() {
+    return startOfDay(this.now(), this.timezone, 1)
+  }
+
+  /** What everything cost since local midnight, or one Job. A run counts on the day it ends. */
+  private spentToday(job?: number) {
+    return this.costOf(job, startOfDay(this.now(), this.timezone))
+  }
+
+  private costOf(job?: number, since = 0) {
+    const { cost, listed } = this.store.one<{ cost: number | null; listed: number | null }>(
+      `SELECT sum(cost) AS cost,max(list_price) AS listed FROM turns
+      WHERE cost IS NOT NULL AND finished>=? ${job === undefined ? '' : 'AND job=?'}`,
+      since,
+      ...(job === undefined ? [] : [job]),
+    )!
+    return { dollars: cost ?? 0, listPrice: !!listed }
+  }
+
+  /** The Job's check, if its next run needs no agent. That costs nothing, so a spending limit does not hold it. */
+  private checkedBy(job: Job) {
+    const check = this.checks.of(job.id)
+    return check && !this.checks.needsAgent(job, 0) ? check : undefined
+  }
+
+  /** Which spending limit keeps a scheduled run waiting for the next day. */
+  private held(job: Job): keyof SpendingLimits | undefined {
+    const { perDay, perJob } = this.limits
+    if (job.reminder || job.wanted) return undefined
+    if (perDay !== null && this.spentToday().dollars >= perDay) return 'perDay'
+    if (perJob !== null && this.spentToday(job.id).dollars >= perJob) return 'perJob'
+    return undefined
+  }
+
+  /** Something about spending that the owner hears once a day. */
+  private tellOnce(what: string, text: () => string) {
+    const today = localTime(this.now(), this.timezone).slice(0, 14)
+    if (this.store.get(`spending:${what}`) === today) return
+    this.store.set(`spending:${what}`, today)
+    this.tell(text(), { later: true })
+  }
+
+  private tellWaiting(waits: Job[]) {
+    const goOn = 'Chat and anything you ask for right now still work.'
+    const names = (jobs: Job[]) => list.format(jobs.map((job) => `#${job.id} (${nameOf(job)})`))
+    if (waits.some((job) => this.held(job) === 'perDay'))
+      return this.tellOnce('day', () => {
+        // Those that would still have run later today wait too.
+        const jobs = this.store
+          .jobs("state='active' AND min(due,coalesce(retry_at,due))<? ORDER BY id", this.tomorrow())
+          .filter((job) => this.held(job) && (waits.some(({ id }) => id === job.id) || !this.checkedBy(job)))
+        const wait = jobs.length === 1 ? 'waits' : 'wait'
+        return `I've reached the limit of ${dollars(this.limits.perDay!)} for today, so ${names(jobs)} ${wait} until midnight. ${goOn}`
+      })
+    for (const job of waits)
+      this.tellOnce(
+        `job:${job.id}`,
+        () => `${names([job])} has reached the limit of ${dollars(this.limits.perJob!)} a day for one job, so it waits until midnight. ${goOn}`,
+      )
+  }
+
+  private warnOfLimit() {
+    const { perDay } = this.limits
+    const spent = this.spentToday()
+    if (perDay === null || spent.dollars < perDay * 0.8) return
+    this.tellOnce(
+      'warned',
+      () => `Heads up, today has cost ${dollars(spent.dollars)}${spent.listPrice ? LIST : ''}. The limit is ${dollars(perDay)}, and scheduled jobs wait until midnight once it's reached.`,
+    )
   }
 
   private remind(job: Job) {
@@ -954,6 +1081,12 @@ export class Coordinator {
       }
       let busy = this.running.size
       for (const worker of this.nextWorkers()) {
+        // The limit may have been reached while it was in line.
+        const job = db.job(worker.job!)!
+        if (this.held(job)) {
+          this.tellWaiting([job])
+          continue
+        }
         if (busy >= this.maxWorkers + (worker.wanted ? this.spareWorkers : 0)) break
         launches.push([worker, this.claim(worker)])
         busy++
@@ -1130,9 +1263,15 @@ export class Coordinator {
       )
       .reverse()
       .map(({ who, body }) => `${who}: ${clip(body, 500)}`)
+    const spent = this.spentToday()
+    const { perDay, perJob } = this.limits
     return ownerPrompt({
       now,
       timezone,
+      spending: {
+        today: `${dollars(spent.dollars)}${spent.listPrice ? ' at list price' : ''}`,
+        limits: { everything: perDay ?? 'none', 'each job': perJob ?? 'none' },
+      },
       earlierSummary,
       ...(continues ? { sentWithoutYou: this.sentWithoutYou(turn) } : { recentMessages }),
       jobs,
@@ -1184,11 +1323,12 @@ export class Coordinator {
   /** The thread remembers a Job it has been shown, so after that it only gets what may have changed. */
   private view(job: Job, shown: Record<string, string>) {
     const worked = this.lastSuccess(job.id)
-    const { n, cost } = this.store.one<{ n: number; cost: number | null }>(
-      "SELECT sum(status='done') AS n,sum(cost) AS cost FROM turns WHERE job=? AND kind='worker'",
+    const { n, unknown } = this.store.one<{ n: number; unknown: number }>(
+      "SELECT sum(status='done') AS n,sum(status='done' AND cost IS NULL) AS unknown FROM turns WHERE job=? AND kind='worker'",
       job.id,
     )!
     const check = this.checks.of(job.id)
+    const cost = this.costOf(job.id)
     const news = {
       job: job.id,
       name: job.name ?? undefined,
@@ -1196,7 +1336,11 @@ export class Coordinator {
       check: check && this.checks.summary(check),
       lastWorked: worked ? localTime(worked, this.timezone) : undefined,
       runs: n || undefined,
-      workerCost: cost === null ? (n ? 'Dashes has no record of it' : undefined) : `$${cost && cost.toFixed(cost < 0.1 ? 3 : 2)}`,
+      cost: !n
+        ? undefined
+        : unknown === n
+          ? 'not known'
+          : `${dollars(cost.dollars)}${cost.listPrice ? ' at list price' : ''}${unknown ? `, without ${unknown} runs whose cost is not known` : ''}`,
       totals: this.totals(job.id),
     }
     const details = {
@@ -1262,7 +1406,8 @@ export class Coordinator {
         made.again = true
         // Nobody is waiting for a scheduled run, so one text about the finished work is enough.
         if (!this.awaited(turn)) made.quiet = true
-        return `Running it again now. You will get the new report. ${made.quiet ? 'Nothing is sent to the owner until then.' : 'Text the owner only what is already worth knowing, or call stay_quiet.'}`
+        const when = this.held(this.store.job(turn.job!)!) ? 'It runs again after midnight, because a spending limit is reached.' : 'Running it again now.'
+        return `${when} You will get the new report. ${made.quiet ? 'Nothing is sent to the owner until then.' : 'Text the owner only what is already worth knowing, or call stay_quiet.'}`
       }
       if (turn.kind !== 'owner')
         throw new Refusal('Only the owner can ask for that. Tell them what you found and let them decide.')
@@ -1382,13 +1527,17 @@ export class Coordinator {
     const db = this.store
     const ref = result ?? failure
     db.exec(
-      'UPDATE turns SET thread_id=coalesce(?,thread_id),run_id=coalesce(?,run_id),cost=?,finished=? WHERE id=?',
+      // A chat turn that is tried again keeps what the earlier attempts cost.
+      `UPDATE turns SET thread_id=coalesce(?1,thread_id),run_id=coalesce(?2,run_id),
+      cost=CASE WHEN ?3 IS NULL THEN cost ELSE coalesce(cost,0)+?3 END,list_price=max(list_price,?4),finished=?5 WHERE id=?6`,
       ref?.threadId ?? null,
       ref?.runId ?? null,
       ref?.cost ?? null,
+      Number(!!ref?.listPrice),
       this.now(),
       turn.id,
     )
+    if (ref?.cost) this.warnOfLimit()
     if (turn.kind !== 'worker' && ref?.threadId) db.set('mainThread', ref.threadId)
     if (turn.kind === 'summary') {
       // Whatever happens, the next message starts a new thread. An older summary is better than none.
@@ -1452,10 +1601,11 @@ export class Coordinator {
     // A question that arrived during this run still needs a run of its own.
     const waiting = !!job.asked && job.asked !== turn.body
     db.exec(
-      'UPDATE jobs SET fix=NULL,handoff=coalesce(?,handoff),failures=?,state=? WHERE id=?',
+      'UPDATE jobs SET fix=NULL,handoff=coalesce(?,handoff),failures=?,state=?,wanted=? WHERE id=?',
       report.handoff ?? null,
       worked ? 0 : job.failures,
       job.schedule || waiting ? job.state : 'finished',
+      Number(waiting && job.wanted),
       job.id,
     )
     if (waiting) db.exec('UPDATE jobs SET retry_at=? WHERE id=?', this.now(), job.id)
@@ -1544,10 +1694,11 @@ export class Coordinator {
       const failures = job!.failures + 1
       const delay = this.retryDelaysMs[failures - 1]
       db.exec(
-        'UPDATE jobs SET failures=?,retry_at=?,state=? WHERE id=?',
+        'UPDATE jobs SET failures=?,retry_at=?,state=?,wanted=? WHERE id=?',
         failures,
         delay === undefined ? null : this.now() + delay,
         delay === undefined && !job!.schedule ? 'failed' : job!.state,
+        delay === undefined ? 0 : job!.wanted,
         job!.id,
       )
       if (delay !== undefined) return
@@ -1620,19 +1771,19 @@ export class Coordinator {
     this.store.exec("UPDATE turns SET status='skipped' WHERE kind='summary' AND status='queued'")
   }
 
-  /** Queues a text. Unprompted news from a repeating Job waits until quiet hours are over, unless `now`. */
+  /** Queues a text. News from a repeating Job, unless `now`, and anything marked `later` wait until quiet hours are over. */
   private tell(
     text: string,
-    about: { job?: Job; report?: number | null; asks?: Question; now?: boolean; picture?: number } = {},
+    about: { job?: Job; report?: number | null; asks?: Question; now?: boolean; later?: boolean; picture?: number } = {},
   ) {
-    const { job, report = null, asks = null, now = false, picture = null } = about
+    const { job, report = null, asks = null, now = false, later = false, picture = null } = about
     for (const body of split(text))
       this.store.exec(
         'INSERT INTO outbox(body,job,revision,hold,report,asks,picture,at) VALUES (?,?,?,?,?,?,?,?)',
         body,
         job?.id ?? null,
         job?.revision ?? null,
-        Number(!!job?.schedule && !job.urgent && !now),
+        Number(later || (!!job?.schedule && !job.urgent && !now)),
         report,
         asks,
         picture,
