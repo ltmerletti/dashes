@@ -138,24 +138,17 @@ function harness(inner: AgentStarter['run'], files: Record<string, string> = {})
     checkpoint: ReturnType<typeof vi.fn>
     cancel: ReturnType<typeof vi.fn>
   }> = []
-  /** What the sandbox was asked to do, in order. */
-  const log: string[] = []
   const sandbox = (image: string): SandboxOptions['workspace'] => ({
     async open(job) {
       const aborter = new AbortController()
-      const checkpoint = vi.fn(async () => {
-        log.push('checkpoint')
-        aborter.abort()
-      })
+      const checkpoint = vi.fn(async () => aborter.abort())
       const cancel = vi.fn(async () => aborter.abort())
       runs.push({ job, image, checkpoint, cancel })
       return {
         signal: aborter.signal,
-        page: image === 'browser' ? 'http://owner.test/abc' : undefined,
         checkpoint,
         cancel,
         execute: async (op) => {
-          log.push(op.op === 'shell' ? `shell ${op.command}` : op.op)
           if (op.op === 'put') files[op.path] = op.content
           if (op.op === 'look') {
             const data = files[op.path.replace('/workspace/', '')]
@@ -183,7 +176,7 @@ function harness(inner: AgentStarter['run'], files: Record<string, string> = {})
       browserWorkspace: sandbox('browser'),
     },
   )
-  return { runtime, runs, log }
+  return { runtime, runs }
 }
 const turn = (jobId: string): TurnInput => ({ role: 'worker', requestId: jobId, prompt: 'go', jobId })
 const never = new AbortController().signal
@@ -305,7 +298,7 @@ test('a lead shares its sandbox with helpers, which queue for places and report 
 })
 
 test('a run costs what its own Pi sessions say, and nothing from before it or beside it', async () => {
-  const start = Date.now()
+  const start = Date.now() - 1000
   mkdirSync(sessionsFolder(home))
   const session = (name: string, cwd: string, at: number, ...costs: number[]) =>
     writeFileSync(
@@ -338,22 +331,6 @@ test('only a Job with the browser tool gets the browser sandbox', async () => {
     ['job-1', 'plain'],
     ['job-2', 'browser'],
   ])
-})
-
-test('a page left open is closed before the files are saved, and a run without one never asks', async () => {
-  const { runtime, log } = harness(async (input) => {
-    // Both runs take the first free place, one after the other.
-    attach(slotA, `t-${input.jobId}`)
-    return { threadId: `t-${input.jobId}`, runId: 'r', text: '' }
-  })
-  const close = 'shell node /opt/browser/handoff.js --close'
-  await (await runtime.run({ ...turn('1'), tools: ['browser'] }, never, async () => '')).settle!(true)
-  expect(log.indexOf(close)).toBeGreaterThan(-1)
-  expect(log.indexOf(close)).toBe(log.indexOf('checkpoint') - 1)
-  log.length = 0
-  await (await runtime.run({ ...turn('2'), tools: [] }, never, async () => '')).settle!(true)
-  expect(log).not.toContain(close)
-  expect(log).toContain('checkpoint')
 })
 
 test('a run that fails or was entered by another thread leaves nothing open', async () => {

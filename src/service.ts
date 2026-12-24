@@ -19,8 +19,6 @@ export const browserLimits = {
   pidsLimit: 1024,
   openFiles: 8192,
   tmpSizeMb: 512,
-  // The page a person taps on, which the owner opens from their phone.
-  page: true,
   egress: {
     requestTimeoutMs: 300_000,
     maxConnections: 200,

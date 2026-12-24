@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // `browse URL` prints a page as text. Scripts can `require('browser')` for a Playwright page instead.
-const { spawn } = require('node:child_process')
-const { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs')
+const { mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { open, FOLDER } = require('./open.js')
 
@@ -14,13 +13,6 @@ const FORBIDDEN_MS = 30 * 24 * 60 * 60_000
 /** A command is stopped after two minutes and its output is lost, so stop opening pages before that. */
 const TIME_MS = 90_000
 const PICTURES = 8
-/** The page a person taps on, while it is open. */
-const HANDOFF = join(FOLDER, 'handoff.json')
-/** A page a person got the browser through, waiting to be opened again. */
-const CLEARED = join(FOLDER, 'cleared.json')
-/** Two handoffs for one part of a site this close together would be two links to watch. */
-const HANDOFF_MS = 30 * 60_000
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const between = (low, high) => low + Math.random() * (high - low)
 
@@ -177,123 +169,38 @@ const area = (url) => `${host(url)}/${new URL(url).pathname.split('/')[1] ?? ''}
 
 function sites() {
   try {
-    return { known: [], avoid: {}, handed: {}, ...JSON.parse(readFileSync(SITES, 'utf8')) }
+    return JSON.parse(readFileSync(SITES, 'utf8'))
   } catch {
-    return { known: [], avoid: {}, handed: {} }
+    return { known: [], avoid: {} }
   }
 }
 
-function keep(next) {
-  mkdirSync(FOLDER, { recursive: true })
-  // A page being served writes this too, so the scratch file belongs to the process writing it.
-  const scratch = `${SITES}.${process.pid}.new`
-  writeFileSync(scratch, JSON.stringify(next))
-  renameSync(scratch, SITES)
-}
-
 function remember(url, state) {
-  const { known, avoid, handed } = sites()
+  const { known, avoid } = sites()
   if (!known.includes(host(url))) known.push(host(url))
   delete avoid[area(url)]
   if (state === 'forbidden') avoid[host(url)] = Date.now() + FORBIDDEN_MS
   else if (state !== 'ok') avoid[area(url)] = Date.now() + REST_MS
-  keep({ known, avoid, handed })
-}
-
-/** Notes that the owner has been given a page for this part of the site. */
-function markHanded(url) {
-  const { known, avoid, handed } = sites()
-  keep({ known, avoid, handed: { ...handed, [area(url)]: Date.now() } })
-}
-
-function handedRecently(url) {
-  return (sites().handed[area(url)] ?? 0) > Date.now() - HANDOFF_MS
-}
-
-/** The page a person taps on, if one is being served right now. */
-function live() {
-  try {
-    const entry = JSON.parse(readFileSync(HANDOFF, 'utf8'))
-    if (!entry?.pid) return undefined
-    process.kill(entry.pid, 0)
-    return entry
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Starts the page a person taps on. It has to outlive this command, so it gets a copy of the browser's
- * saved files rather than the ones in use here.
- */
-async function offer(url) {
-  const link = process.env.DASHES_HANDOFF_LINK
-  if (!link) return undefined
-  const running = live()
-  // One page at a time, so another URL waiting on the owner does not get a second one.
-  if (running) return running.url === url ? running.link : undefined
   mkdirSync(FOLDER, { recursive: true })
-  const log = openSync(join(FOLDER, 'handoff.log'), 'a')
-  const child = spawn(process.execPath, [join(__dirname, 'handoff.js'), url], {
-    detached: true,
-    stdio: ['ignore', log, log],
-  })
-  child.unref()
-  closeSync(log)
-  for (let i = 0; i < 50; i++) {
-    const entry = live()
-    if (entry?.url === url) return entry.link
-    await sleep(100)
-  }
-  return undefined
+  writeFileSync(`${SITES}.new`, JSON.stringify({ known, avoid }))
+  renameSync(`${SITES}.new`, SITES)
 }
 
-/** The page the owner got the browser through, while it has not been opened again. */
-function cleared() {
-  try {
-    return JSON.parse(readFileSync(CLEARED, 'utf8')).url
-  } catch {
-    return undefined
-  }
-}
-
-/** Whether this is the page the owner just got the browser through. */
-function justCleared(url) {
-  const page = cleared()?.replace(/\/$/, '')
-  return page !== undefined && page === url.replace(/\/$/, '')
-}
-
-const WAITING =
-  'Tell the owner that link word for word. They tap what the page waits for and press Done, then open this URL again.'
 const INSTEAD =
   'Trying again soon makes it worse. Use another kind of page on that site, its API or feed, or another source, and leave this for a later run.'
 const WHY = {
   refused: `This site refused the browser. ${INSTEAD}`,
   checking: `This site wants to check that a person is there. ${INSTEAD}`,
   forbidden:
-    'This site says AI agents may not use it. Use its official API or another source, and say so in your report.',
+    'This site says AI agents may not use it. Do not try to get past that. Use its official API or another source, and say so in your report.',
 }
-
-/**
- * What the worker is told when a page turned it away. A page for the owner is started, unless one for this
- * part of the site was started very recently or none can be.
- */
-async function blocked(url, state, status, handoff) {
+/** What the worker is told when a page turned it away. */
+function blocked(url, state, status) {
   remember(url, state)
-  const lines = [`${url} (HTTP ${status ?? 'unknown'})`, WHY[state]]
-  const open = handoff && live()
-  if (open?.url === url) lines.push(`A page for the owner is already open: ${open.link}`)
-  // One page at a time, so another URL waiting on the owner keeps this one waiting too.
-  else if (open) lines.push(`The owner is still being asked about ${open.url}, so this waits too.`)
-  else if (handoff && !handedRecently(url) && (await offer(url))) {
-    markHanded(url)
-    lines.push(`A page for the owner is open: ${live()?.link}`)
-  }
-  if (lines.length > 2) lines.push(WAITING)
-  return { text: lines.join('\n'), ok: false }
+  return { text: `${url} (HTTP ${status ?? 'unknown'})\n${WHY[state]}`, ok: false }
 }
 
-async function show(page, url, { scrolls, pictures, name, handoff }) {
+async function show(page, url, { scrolls, pictures, name }) {
   const seen = new Map()
   if (pictures) page.on('response', (next) => next.request().resourceType() === 'image' && seen.set(next.url(), next))
   const { origin, pathname } = new URL(url)
@@ -303,16 +210,15 @@ async function show(page, url, { scrolls, pictures, name, handoff }) {
     const front = await visit(page, origin).catch(() => undefined)
     const frontStatus = front?.status()
     const frontState = await verdict(page, frontStatus)
-    if (frontState !== 'ok') return blocked(url, frontState, frontStatus, handoff)
+    if (frontState !== 'ok') return blocked(origin, frontState, frontStatus)
     if (front?.ok()) referer = `${origin}/`
     await sleep(between(1000, 2500))
   }
   const response = await visit(page, url, { referer })
   const status = response?.status()
   const state = await verdict(page, status)
-  if (state !== 'ok') return blocked(url, state, status, handoff)
-  // It works now, so a page kept for it has done its job.
-  if (justCleared(url)) rmSync(CLEARED, { force: true })
+  if (state !== 'ok') return blocked(url, state, status)
+  remember(url, state)
   for (let i = 0; i < scrolls; i++) {
     await page.mouse.wheel(0, between(2200, 3200))
     await sleep(between(900, 1600))
@@ -326,19 +232,17 @@ async function show(page, url, { scrolls, pictures, name, handoff }) {
   return { text: lines.join('\n'), ok: !response || status < 400 }
 }
 
-const usage = `Usage: browse [--scroll TIMES] [--pictures FOLDER] [--anyway] [--no-handoff] URL...   (up to 8 pages)
+const usage = `Usage: browse [--scroll TIMES] [--pictures FOLDER] [--anyway] URL...   (up to 8 pages)
   --pictures FOLDER   also save what each page looks like and its largest pictures, as JPEG files
-  --anyway            open a page even if that part of the site turned the browser away in the last half hour
-  --no-handoff        do not start a page for the owner when a site wants a person`
+  --anyway            open a page even if that part of the site turned the browser away in the last half hour`
 
 function options(args) {
-  const found = { scrolls: 0, pictures: undefined, anyway: false, handoff: true, urls: [] }
+  const found = { scrolls: 0, pictures: undefined, anyway: false, urls: [] }
   while (args.length) {
     const arg = args.shift()
     if (arg === '--scroll') found.scrolls = Number(args.shift())
     else if (arg === '--pictures') found.pictures = args.shift() ?? '-'
     else if (arg === '--anyway') found.anyway = true
-    else if (arg === '--no-handoff') found.handoff = false
     else found.urls.push(arg)
   }
   const { scrolls, pictures, urls } = found
@@ -352,16 +256,7 @@ async function main() {
     console.error(usage)
     process.exit(2)
   }
-  const { scrolls, pictures, anyway, handoff, urls: wantedUrls } = wanted
-  // A page the owner has just got the browser through is opened first, and is no longer held back.
-  const urls = [...wantedUrls]
-  const kept = cleared()
-  if (kept) {
-    const saved = sites()
-    delete saved.avoid[area(kept)]
-    keep(saved)
-    if (!urls.includes(kept) && urls.length < 8) urls.unshift(kept)
-  }
+  const { scrolls, pictures, anyway, urls } = wanted
   const { avoid } = sites()
   const failed = (i, why) => (results[i] = { ok: false, text: `${urls[i]}\n${why}` })
   const results = []
@@ -383,7 +278,7 @@ async function main() {
           continue
         }
         if (turn) await sleep(between(1500, 4000))
-        const loaded = show(tab, urls[i], { scrolls, pictures, handoff, name: String(i + 1) }).then(
+        const loaded = show(tab, urls[i], { scrolls, pictures, name: String(i + 1) }).then(
           (result) => (results[i] ??= result),
           (error) => results[i] ?? failed(i, error.message),
         )

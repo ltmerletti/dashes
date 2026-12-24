@@ -160,10 +160,6 @@ export class SandboxRuntime implements AgentRuntime {
       cleanup.push(() => signal.removeEventListener('abort', over))
       const run = await workspace.open(`job-${jobId}`, life.signal)
       cleanup.push(() => run.cancel())
-      const closePage = () =>
-        run.page
-          ? run.execute({ op: 'shell', command: 'node /opt/browser/handoff.js --close' }).catch(() => undefined)
-          : Promise.resolve()
       const { watched, activity, keep } = observed(run)
       save = keep
       const pipe = await bindPiWorkspace(watched)
@@ -209,11 +205,7 @@ export class SandboxRuntime implements AgentRuntime {
         cost: bill.dollars,
         settle: async (accepted) => {
           try {
-            if (accepted) {
-              // The page holds the browser's files, so it goes before they are saved.
-              await closePage()
-              await run.checkpoint()
-            }
+            if (accepted) await run.checkpoint()
           } finally {
             await release()
           }
@@ -336,7 +328,6 @@ function observed(run: WorkspaceRun) {
   let last: Promise<unknown> = Promise.resolve()
   const watched: WorkspaceRun = {
     signal: run.signal,
-    page: run.page,
     checkpoint: () => run.checkpoint(),
     cancel: () => run.cancel(),
     async execute(operation, signal) {
@@ -357,8 +348,6 @@ function observed(run: WorkspaceRun) {
   const keep = async () => {
     closed = true
     await last
-    // A page still open would save its browser half written, and with it the files it holds.
-    if (run.page) await run.execute({ op: 'shell', command: 'node /opt/browser/handoff.js --close' }).catch(() => undefined)
     await run.checkpoint()
   }
   return { watched, activity, keep }
