@@ -4,7 +4,7 @@ import { lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile 
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { containerFiles } from './container-files.js'
-import { PICTURE_BYTES } from '../picture.js'
+import { FILE_BYTES, PICTURE_BYTES } from '../picture.js'
 import { dockerCli, DockerInterrupted, type DockerRequest, type DockerResult } from './docker-cli.js'
 import {
   egressProxySource,
@@ -16,6 +16,7 @@ import {
 export const TOOL_BYTES = 65_536
 /** A picture as base64. */
 const PICTURE_TEXT = Math.ceil(PICTURE_BYTES / 3) * 4
+const FILE_TEXT = Math.ceil(FILE_BYTES / 3) * 4
 const PROXY_PORT = 3128
 const MANAGEMENT = { timeoutMs: 12_000, outputBytes: 64 * 1024 }
 const CHECKPOINT_TIMEOUT_MS = 300_000
@@ -45,12 +46,17 @@ export const workspaceOperation = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('write'), path: relativePath, content: text(TOOL_BYTES) }),
   /** Reads a picture, as base64. */
   z.strictObject({ op: z.literal('look'), path: relativePath }),
+  /** Reads a file for the owner, as base64. */
+  z.strictObject({ op: z.literal('take'), path: relativePath }),
   /** Writes a picture given as base64, and the folders it needs. */
   z.strictObject({ op: z.literal('put'), path: relativePath, content: z.base64().max(PICTURE_TEXT) }),
   z.strictObject({ op: z.literal('list'), path: z.union([z.enum(['.', '/workspace', '/workspace/']).transform(() => '.'), relativePath]) }),
 ])
 
 export type WorkspaceOperation = z.infer<typeof workspaceOperation>
+
+const outputLimit = (op: WorkspaceOperation['op']) =>
+  op === 'look' ? PICTURE_TEXT + 1024 : op === 'take' ? FILE_TEXT + 1024 : TOOL_BYTES
 
 export const workspaceResult = z.strictObject({
   exitCode: z.number().int(),
@@ -664,7 +670,7 @@ class DockerRun implements WorkspaceRun {
         : undefined
     this.active = this.docker(workerExec(this.name, command, stdin !== undefined, opId), {
       timeoutMs: this.config.commandTimeoutMs,
-      outputBytes: operation.op === 'look' ? PICTURE_TEXT + 1024 : TOOL_BYTES,
+      outputBytes: outputLimit(operation.op),
       signal: signal ? AbortSignal.any([this.signal, signal]) : this.signal,
       input: stdin,
     })

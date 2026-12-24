@@ -251,6 +251,25 @@ describe('TelegramChannel.receive', () => {
     expect([file.type, file.name, await file.text()]).toEqual(['image/png', 'photo.png', 'pixels'])
   })
 
+  it('sends any other file as a document under its own name', async () => {
+    let sent: { url: string; body: FormData } | undefined
+    const channel = new TelegramChannel({
+      token: TEST_TOKEN,
+      chatId: TEST_CHAT_ID,
+      userId: TEST_USER_ID,
+      fetch: async (input, init) => {
+        sent = { url: String(input), body: init?.body as FormData }
+        return jsonResponse({ ok: true, result: { message_id: 8 } })
+      },
+    })
+    const file = { type: 'application/octet-stream', name: 'sheet.pdf', data: Buffer.from('a page').toString('base64') }
+    expect(await channel.send('The sheet', new AbortController().signal, file)).toEqual({ messageId: '8' })
+    expect(sent!.url).toMatch(/\/sendDocument$/)
+    expect(sent!.body.get('caption')).toBe('The sheet')
+    const document = sent!.body.get('document') as File
+    expect([document.name, await document.text()]).toEqual(['sheet.pdf', 'a page'])
+  })
+
   it('does not advance past an update when accept throws', async () => {
     const controller = new AbortController()
     let calls = 0
