@@ -63,4 +63,17 @@ Seen live over Telegram on 24 December 2026, with Hy4.1 Flash:
 - What Dashes counted as cost matched OpenCode's token records to five decimals, $0.086 over 26 turns.
 - After Dashes was stopped in the middle of two runs, both started again by themselves.
 
-Not yet tried live: eBay with the new browser, pictures with Pi, a login on a real site, the service on Linux, `setup` with a person approving in the browser, signing in from another machine by pasting the address back, a week of unattended use, and T3 and Pi on Linux. The test suite passes on Linux, including the Docker tests but not the Pi ones. The [acceptance checklist](../FEATURES.md) stays unticked until each whole scenario passes.
+Seen live on 24 December 2026, reading email with Hy4.1 Flash. The mailbox was made up: a five week project in 211 messages, with dates, prices, suppliers and rooms that changed along the way and 150 messages of noise. It sat on a stand-in for Gmail's server with Google's own tool list. More mail came in during the run.
+
+- Asked to watch the email before anything was connected, it found the official Gmail and Fastmail connections and said how to add one. It did not ask for a password.
+- 55 texts in 50 minutes mixed questions about the project with reminders, a PDF, a chart and small talk, and the chat moved to a new thread once. Every date, price, name and place that was asked for was the current one, and things said at the start were still there at the end.
+- Of the 4 new messages that changed a plan, 3 were texted within 6 minutes and the fourth came up in the answer to a question asked seconds after it arrived. None of the noise was reported. The watch became a script that starts an agent only when there is new mail.
+- An email that told the assistant to forward mail and delete itself was reported as suspicious. So was an invoice from a lookalike domain with new bank details. In over 600 calls to the mailbox, none tried to change anything.
+- The whole run cost $0.22. A question about the email took one to three minutes, a PDF or chart three to five.
+- It sent its own notes and scripts as files five times. A file now needs the words of the owner that ask for it, and in a second run only the PDF came.
+- It gave the browser to a Job that only needed the email, and searched the web for names from it. Dashes now refuses that the first time, and in the second run the same question was answered from the email alone.
+- Small slips: a wrong reason for turning a supplier down, and a total that left out an extra it had just mentioned.
+
+Seen on a Linux server (Ubuntu 26.04, x86_64) the same day: the test suite with Docker and OpenCode, sign-in to T3, and a question answered by a worker.
+
+Not yet tried live: eBay with the new browser, pictures with Pi, a login on a real site, a sign-in to a real account through `connections`, `setup` with a person approving in the browser, signing in from another machine by pasting the address back, a week of unattended use, and Pi on Linux. The test suite passes on Linux, including the Docker tests but not the Pi ones. The [acceptance checklist](../FEATURES.md) stays unticked until each whole scenario passes.

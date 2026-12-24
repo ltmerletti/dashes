@@ -1654,7 +1654,7 @@ export class Coordinator {
         // Nobody is waiting for a scheduled run, so one text about the finished work is enough.
         if (!this.awaited(turn)) made.quiet = true
         const when = this.held(this.store.job(turn.job!)!) ? 'It runs again after midnight, because a spending limit is reached.' : 'Running it again now.'
-        return `${when} You will get the new report. ${made.quiet ? 'Nothing is sent to the owner until then.' : 'Text the owner only what is already worth knowing, or call stay_quiet.'}`
+        return `${when} You will get the new report. ${made.quiet ? 'Nothing is sent to the owner until then.' : 'The owner already knows you are working on it, so call stay_quiet, unless part of the answer is right and they can use it now. Do not text that something is being redone.'}`
       }
       if (turn.kind !== 'owner')
         throw new Refusal('Only the owner can ask for that. Tell them what you found and let them decide.')
