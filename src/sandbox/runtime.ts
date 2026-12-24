@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { AgentRuntime, ToolHandler, ToolSpec, TurnInput, TurnResult } from '../contracts.js'
+import type { AgentRuntime, CheckResult, ToolHandler, ToolSpec, TurnInput, TurnResult } from '../contracts.js'
 import type { DockerWorkspace, WorkspaceRun } from '../workspace/docker-workspace.js'
 import { bindPiWorkspace } from '../workspace/pi-binding.js'
 import { seen } from '../workspace/pi-extension.js'
@@ -114,11 +114,29 @@ export class SandboxRuntime implements AgentRuntime {
     }
   }
 
+  /** Takes no T3 project, so it never keeps an agent waiting. */
+  async check(
+    { jobId, tools, command }: Parameters<AgentRuntime['check']>[0],
+    signal: AbortSignal,
+  ): Promise<CheckResult> {
+    const run = await this.workspaceFor(tools).open(`job-${jobId}`, signal)
+    try {
+      const result = await run.execute({ op: 'shell', command }, signal)
+      return { ...result, settle: (accepted) => (accepted ? run.checkpoint() : run.cancel()) }
+    } catch (error) {
+      await run.cancel().catch(() => undefined)
+      throw error
+    }
+  }
+
+  private workspaceFor(tools?: TurnInput['tools']) {
+    return tools?.includes('browser') ? this.options.browserWorkspace : this.options.workspace
+  }
+
   private async runWorker(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult> {
     const { home, slots, helperSlots, workerTools, leadTools } = this.options
     const leads = !!input.lead && helperSlots.length > 0
-    const { workspace: plain, browserWorkspace } = this.options
-    const workspace = input.tools?.includes('browser') ? browserWorkspace : plain
+    const workspace = this.workspaceFor(input.tools)
     const jobId = input.jobId
     if (!jobId) throw new Error('A worker needs a Job')
     const slot = slots.find((candidate) => ![...this.leases.values()].includes(candidate))

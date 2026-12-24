@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { addFound, broken, CHECK_SECONDS, Checks, dayPasses, MAX_CHECKS, type Check } from './checks.js'
 import {
   OFFSET_LIFETIME_MS,
   type AgentRuntime,
@@ -29,6 +30,7 @@ import {
   isQuiet,
   localTime,
   nextRun,
+  parseEvery,
   parseLocal,
   type QuietHours,
   type Schedule,
@@ -85,6 +87,8 @@ interface Change {
   name?: string
   objective?: string
   schedule?: Schedule
+  /** Goes with a schedule. Null if the owner wants it no faster than that. */
+  checkEvery?: number | null
   urgent?: boolean
   tools?: WorkerTool[]
 }
@@ -94,6 +98,7 @@ interface Work {
   task: string
   tools?: WorkerTool[]
   schedule?: Schedule
+  checkEvery?: number | null
   urgent?: boolean
   reminder?: boolean
 }
@@ -108,6 +113,8 @@ const MAX_CORRECTIONS = 5
 /** How long quiet runs of a Job can go by without the main agent looking at one. */
 const UNSEEN_MS = 24 * 60 * 60_000
 const MAX_MESSAGE = 4000
+/** How much of what a check printed an agent is shown. */
+const MAX_FOUND = 8000
 const unfinished = "status IN ('queued','running','uncertain','needs_input')"
 const stuck = "status IN ('uncertain','needs_input')"
 const commands = /^\/(help|status|pause|resume|stop|retry|skip)(?:\s+#?(\d+))?$/i
@@ -176,6 +183,8 @@ function classify(error: unknown): Failure {
 export class Coordinator {
   private readonly pending = new Set<Promise<void>>()
   private readonly running = new Map<number, AbortController>()
+  private readonly checking = new Map<number, AbortController>()
+  private readonly checks: Checks
   private readonly halt = new AbortController()
   private readonly cancelled = new Set<number>()
   private closed = false
@@ -214,6 +223,7 @@ export class Coordinator {
     this.helpers = options.helpers ?? false
     this.maxMainTurns = options.maxMainTurns ?? 40
     this.offsetKey = options.channelName ? `offset:${options.channelName}` : 'offset'
+    this.checks = new Checks(store, this.now, this.timezone, this.minIntervalSeconds)
     localTime(0, this.timezone) // Fail now rather than on the first message if the name is wrong.
     this.transact(() => {
       const cutOff = store.one("SELECT 1 FROM outbox WHERE status='sending'")
@@ -352,6 +362,7 @@ export class Coordinator {
         job.schedule ? this.firstRun(job.schedule, job.reminder) : job.due,
         id,
       )
+      this.checks.resume(db.job(id)!)
       return `#${id} is back on. ${this.nextUp(db.job(id)!)}`
     }
     if (action === 'run_now' && job.state === 'active' && job.schedule) {
@@ -361,6 +372,7 @@ export class Coordinator {
     }
     if (action === 'stop' && (job.state === 'active' || job.state === 'paused')) {
       this.invalidate(job)
+      this.checks.drop(id)
       db.exec("UPDATE jobs SET state='stopped',retry_at=NULL WHERE id=?", id)
       return `Stopped #${id}.`
     }
@@ -432,13 +444,20 @@ export class Coordinator {
         asked ?? null,
         job.id,
       )
+      // The check will not print it again, and the work on it was not good enough.
+      const found = this.reviewed(turn).found
+      if (found && !asked) this.store.exec('UPDATE jobs SET found=? WHERE id=?', addFound(found, job.found ?? ''), job.id)
       this.rerun(job)
     })
   }
 
   /** The owner's question that a reviewed run was meant to answer. */
   private asked(review: Turn) {
-    return this.store.one<{ body: string }>('SELECT body FROM turns WHERE id=?', review.report)?.body || undefined
+    return this.reviewed(review).body || undefined
+  }
+
+  private reviewed(review: Turn) {
+    return this.store.one<Turn & { output: string }>('SELECT * FROM turns WHERE id=?', review.report)!
   }
 
   private rerun(job: Job): string {
@@ -477,22 +496,25 @@ export class Coordinator {
     // The new instructions or tools replace a run that was due or in progress, so that run is owed again.
     const owed = rewritten && (job.retry_at !== null || this.liveRun(job.id) !== undefined)
     if (rewritten) this.invalidate(job)
+    if (objective !== job.objective) this.checks.drop(job.id)
     let due = at ?? job.due
     if (change.schedule)
       due = owed ? this.firstRun(change.schedule, job.reminder) : nextRun(change.schedule, now, now, this.timezone)
     else if (owed) due = now
     db.exec(
-      `UPDATE jobs SET name=?,state=?,objective=?,tools=?,schedule=?,urgent=?,due=?,
+      `UPDATE jobs SET name=?,state=?,objective=?,tools=?,schedule=?,check_every=?,urgent=?,due=?,
       failures=0,retry_at=NULL WHERE id=?`,
       change.name ?? job.name,
       job.state === 'paused' ? 'paused' : 'active',
       objective,
       tools,
       schedule && JSON.stringify(schedule),
+      change.schedule ? (change.checkEvery ?? null) : job.check_every,
       Number(change.urgent ?? job.urgent),
       due,
       job.id,
     )
+    if (change.schedule) this.checks.reschedule(db.job(job.id)!)
   }
 
   /** New or resumed work at an interval starts right away. Reminders and calendar times wait for the next one. */
@@ -565,7 +587,7 @@ export class Coordinator {
       }
       case 'remind': {
         const { name, text, urgent } = call.args
-        const schedule = this.cadence(call.args)
+        const schedule = this.cadence(call.args, this.minIntervalSeconds)
         const at = this.when(call.args.at)
         if (!schedule === (at === undefined))
           throw new Refusal('Give at for a single reminder, or every or times for one that repeats.')
@@ -579,7 +601,8 @@ export class Coordinator {
           throw new Refusal(
             'Give every, like "4h", or times, like ["08:30"]. Use start_task for one-time work.',
           )
-        const id = this.create({ ...call.args, schedule }, this.firstRun(schedule))
+        const checkEvery = this.faster(call.args)
+        const id = this.create({ ...call.args, schedule, checkEvery }, this.firstRun(schedule))
         return this.repeats(id)
       }
       case 'change_job': {
@@ -587,13 +610,13 @@ export class Coordinator {
         const job = this.find(id)
         if (job.state === 'stopped') throw new Refusal(`Job ${id} is stopped. Set up a new one instead.`)
         if (job.reminder && tools?.length) throw new Refusal('A reminder is only a text, so it has no tools.')
-        const schedule = this.cadence(call.args)
+        const schedule = this.cadence(call.args, job.reminder ? this.minIntervalSeconds : undefined)
         const at = this.when(local)
         const change: Change = {
           ...(name !== undefined && { name }),
           ...(task !== undefined && { objective: task }),
           ...(tools && { tools }),
-          ...(schedule && { schedule }),
+          ...(schedule && { schedule, checkEvery: this.faster(call.args) }),
           ...(urgent !== undefined && { urgent }),
         }
         if (!Object.keys(change).length && at === undefined) throw new Refusal('Say what should change.')
@@ -642,7 +665,7 @@ export class Coordinator {
     }
   }
 
-  private create({ name, task, tools = [], schedule, urgent, reminder }: Work, due: number) {
+  private create({ name, task, tools = [], schedule, checkEvery, urgent, reminder }: Work, due: number) {
     const db = this.store
     const { n } = db.one<{ n: number }>(
       "SELECT count(*) AS n FROM jobs WHERE state IN ('active','paused')",
@@ -650,11 +673,12 @@ export class Coordinator {
     if (n >= this.maxJobs)
       throw new Refusal(`There are already ${n} open Jobs, which is the limit. One has to be stopped first.`)
     const { lastInsertRowid } = db.exec(
-      "INSERT INTO jobs(name,objective,tools,state,schedule,urgent,reminder,due) VALUES (?,?,?,'active',?,?,?,?)",
+      "INSERT INTO jobs(name,objective,tools,state,schedule,check_every,urgent,reminder,due) VALUES (?,?,?,'active',?,?,?,?,?)",
       name,
       task,
       JSON.stringify(tools),
       schedule ? JSON.stringify(schedule) : null,
+      checkEvery ?? null,
       Number(!!urgent),
       Number(!!reminder),
       due,
@@ -676,21 +700,26 @@ export class Coordinator {
 
   private repeats(id: number) {
     const job = this.find(id)
-    const on = `#${id} is on, ${describeSchedule(job.schedule!)}.`
+    const usual = describeSchedule(job.schedule!)
+    const fast = job.check_every && describeSchedule({ every: job.check_every })
+    const on = fast
+      ? `#${id} is on, ${fast} with a quick check if one can do it, and ${usual} until that is ready.`
+      : `#${id} is on, ${usual}.`
     const note = job.state === 'paused' ? `Updated #${id}. It's still paused.` : `${on} ${this.nextUp(job)}`
     return { job: id, receipt: `${note} Tell the owner what you will do and how often.`, note }
   }
 
-  private cadence({ every, times, days }: Cadence): Schedule | undefined {
+  /** Anything faster than an agent can run is left to a check, except where `shortest` says otherwise. */
+  private cadence(
+    { every, times, days }: Cadence,
+    shortest = Math.min(CHECK_SECONDS, this.minIntervalSeconds),
+  ): Schedule | undefined {
     if (every && (times || days)) throw new Refusal('Give either every or times, not both.')
     if (every) {
-      const unit = { s: 1, m: 60, h: 3600, d: 86_400 }[every.slice(-1)]!
-      const seconds = parseInt(every) * unit
-      if (seconds < this.minIntervalSeconds)
-        throw new Refusal(
-          `That is too often. The shortest is ${describeSchedule({ every: this.minIntervalSeconds })}.`,
-        )
-      return { every: seconds }
+      const seconds = parseEvery(every)
+      if (seconds < shortest)
+        throw new Refusal(`That is too often. The shortest is ${describeSchedule({ every: shortest })}.`)
+      return { every: Math.max(seconds, this.minIntervalSeconds) }
     }
     if (days && !times) throw new Refusal('Give times as well. Ask the owner if they did not say.')
     return (
@@ -699,6 +728,12 @@ export class Coordinator {
         days: days ?? ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'],
       }
     )
+  }
+
+  /** The interval the owner asked for, if only a check can keep up with it. */
+  private faster({ every }: Cadence) {
+    const seconds = every ? parseEvery(every) : NEVER
+    return seconds < this.minIntervalSeconds ? seconds : null
   }
 
   private when(local?: string): number | undefined {
@@ -747,7 +782,9 @@ export class Coordinator {
     if (live === 'running') return 'working on it now'
     if (live === 'uncertain' || live === 'needs_input')
       return 'stuck, waiting to hear whether to run it again'
-    const next = job.retry_at ?? job.due
+    if (this.checking.has(job.id)) return 'checking now'
+    const check = this.checks.of(job.id)
+    const next = job.retry_at ?? (check && !this.checks.needsAgent(job, 0) ? check.due : job.due)
     const when = live || next <= this.now() ? 'soon' : friendlyTime(next, this.now(), this.timezone)
     return `${this.failing(job) ? 'failing, tries again' : job.failures ? 'hit a problem, tries again' : 'runs next'} ${when}`
   }
@@ -756,8 +793,10 @@ export class Coordinator {
     const db = this.store
     const jobs = id ? [this.find(id)] : this.currentJobs()
     const lines = jobs.map((job) => {
-      const cadence = job.schedule ? describeSchedule(job.schedule) + ', ' : ''
-      return `#${job.id} ${cadence}${this.phase(job)}: ${id ? clip(job.objective, 1000) : nameOf(job)}`
+      const check = this.checks.of(job.id)
+      const cadence = job.schedule ? this.checks.describePace(job, check?.every ?? null) + ', ' : ''
+      const checked = check ? `, ${this.checks.summary(check)}` : ''
+      return `#${job.id} ${cadence}${this.phase(job)}${checked}: ${id ? clip(job.objective, 1000) : nameOf(job)}`
     })
     if (id) {
       const worked = this.lastSuccess(id)
@@ -859,9 +898,19 @@ export class Coordinator {
       now,
     )
     for (const job of due) {
+      if (this.checking.has(job.id)) {
+        // What the owner asked for does not wait for a check. Without its files saved, the check runs again later.
+        if (job.retry_at !== null && job.retry_at <= now) this.cancelled.add(job.id)
+        continue
+      }
       // Any number of missed runs, and a retry that is also due, become one run.
       const next =
         job.due > now ? job.due : job.schedule ? nextRun(job.schedule, job.due, now, this.timezone) : NEVER
+      const early = job.retry_at !== null && job.retry_at <= now
+      if (!early && !job.reminder && job.schedule && !this.checks.needsAgent(job, next)) {
+        db.exec('UPDATE jobs SET due=? WHERE id=?', next, job.id)
+        continue
+      }
       db.exec('UPDATE jobs SET due=?,retry_at=NULL WHERE id=?', next, job.id)
       if (job.reminder) {
         this.remind(job)
@@ -888,7 +937,7 @@ export class Coordinator {
     if (this.closed) return
     const db = this.store
     const now = this.now()
-    const { launches, delivery } = this.transact(() => {
+    const { launches, checks, delivery } = this.transact(() => {
       this.schedule()
       const launches: Array<[Turn, TurnInput]> = []
       const mainBusy = db.one(
@@ -909,6 +958,10 @@ export class Coordinator {
         launches.push([worker, this.claim(worker)])
         busy++
       }
+      const checks = this.checks
+        .due()
+        .filter(({ job }) => !this.checking.has(job) && !this.running.has(job))
+        .slice(0, MAX_CHECKS - this.checking.size)
       let delivery: Delivery | undefined
       if (now >= this.sendAt && !db.one("SELECT id FROM outbox WHERE status='sending'")) {
         delivery = db.one<Delivery>(
@@ -917,9 +970,10 @@ export class Coordinator {
         )
         if (delivery) db.exec("UPDATE outbox SET status='sending' WHERE id=?", delivery.id)
       }
-      return { launches, delivery }
+      return { launches, checks, delivery }
     })
     for (const [turn, input] of launches) this.track(this.execute(turn, input))
+    for (const check of checks) this.track(this.runCheck(check))
     if (delivery) this.track(this.send(delivery))
   }
 
@@ -929,6 +983,37 @@ export class Coordinator {
       .rows<Turn>("SELECT * FROM turns WHERE kind='worker' AND status='queued' ORDER BY id")
       .map((turn) => ({ ...turn, wanted: this.ownerWaits(turn.job!, turn.body) || !this.lastSuccess(turn.job!) }))
       .sort((a, b) => Number(b.wanted) - Number(a.wanted) || a.id - b.id)
+  }
+
+  /**
+   * Runs a check once. It is only moved on to its next time when it is over, so one that Dashes or the
+   * owner cut off runs again.
+   */
+  private async runCheck({ job: id, command }: Check) {
+    const controller = new AbortController()
+    this.checking.set(id, controller)
+    const signal = AbortSignal.any([controller.signal, this.halt.signal])
+    try {
+      let error: string | undefined
+      try {
+        const { tools } = this.store.job(id)!
+        const { exitCode, stdout, stderr, settle } = await this.runtime.check({ jobId: String(id), tools, command }, signal)
+        const output = stdout.trim()
+        const accepted = exitCode === 0 && !signal.aborted
+        if (accepted && output) this.transact(() => this.checks.found(this.store.job(id)!, output))
+        if (exitCode !== 0) error = `Exit code ${exitCode}. ${(stderr.trim() || output).slice(-1500)}`
+        await settle(accepted)
+      } catch (cause) {
+        error ??= `It could not run: ${clip(cause instanceof Error ? cause.message : 'unknown', 1500)}`
+      }
+      if (signal.aborted) return
+      this.transact(() => {
+        if (this.checks.ran(this.store.job(id)!, error))
+          this.store.exec('UPDATE jobs SET retry_at=? WHERE id=?', this.now(), id)
+      })
+    } finally {
+      this.checking.delete(id)
+    }
   }
 
   private claim(turn: Turn): TurnInput {
@@ -945,6 +1030,7 @@ export class Coordinator {
       input.tools = job.tools
       input.lead = this.leads(job)
       input.title = `${nameOf(job)} #${job.id}`
+      if (!turn.body) db.exec('UPDATE turns SET found=? WHERE id=?', job.found, turn.id)
     } else {
       input.threadId = db.get('mainThread') || undefined
       db.set('mainTurns', String(input.threadId ? Number(db.get('mainTurns') ?? 0) + 1 : 1))
@@ -981,6 +1067,7 @@ export class Coordinator {
         ownerSaid: this.ownerSaid(job.id),
         ownerPictures: this.ownerPictures(job.id).map(({ path }) => `/workspace/${path}`),
         asked: turn.body || undefined,
+        ...(!turn.body && this.checkFor(job)),
         totals: this.totals(job.id),
         lead: this.leads(job)
           ? {
@@ -1007,7 +1094,10 @@ export class Coordinator {
         "SELECT body FROM outbox WHERE job=? AND report IS NOT NULL AND picture IS NULL AND status IN ('sent','sending','queued') ORDER BY id DESC LIMIT 1",
         job.id,
       )?.body
-      const { output } = db.one<{ output: string }>('SELECT output FROM turns WHERE id=?', turn.report)!
+      const { output, found } = this.reviewed(turn)
+      const check = this.checks.of(job.id)
+      const quietRuns = this.quietRuns(turn)
+      const leftCheck = !!(JSON.parse(output) as Report).check
       return reviewPrompt({
         now,
         earlierSummary,
@@ -1016,7 +1106,9 @@ export class Coordinator {
         ownerSaid: this.ownerSaid(job.id),
         waiting: this.awaited(turn),
         ending: this.ending(turn) || undefined,
-        quietRuns: this.quietRuns(turn),
+        quietRuns,
+        found: found ? this.shownFound(found) : undefined,
+        check: check && (leftCheck || quietRuns !== undefined) ? this.shownCheck(job, check) : undefined,
         corrections: this.corrections(job),
         asked: this.asked(turn),
         totals: this.totals(job.id),
@@ -1054,6 +1146,25 @@ export class Coordinator {
     })
   }
 
+  /** What the worker of a repeating Job is told about its check. */
+  private checkFor(job: Job) {
+    const check = this.checks.of(job.id)
+    return {
+      checkEvery: job.check_every ? describeSchedule({ every: job.check_every }) : undefined,
+      check: check && { ...this.shownCheck(job, check), error: broken(check) ? check.error! : undefined },
+      found: job.found ? this.shownFound(job.found) : undefined,
+    }
+  }
+
+  private shownCheck(job: Job, { command, rule, every }: Check) {
+    return { command, rule, every: this.checks.describePace(job, every) }
+  }
+
+  private shownFound(found: string) {
+    const shown = clip(found, MAX_FOUND)
+    return shown === found ? found : `${shown}\n(Cut off here. It was ${found.length} characters in all, so look for the rest in the files of the check.)`
+  }
+
   /** Texts such as "Paused #3" that went out since the last main turn and are not in its thread. */
   private sentWithoutYou(turn: Turn) {
     const last = this.store.rows<{ started: number; output: string | null }>(
@@ -1077,10 +1188,12 @@ export class Coordinator {
       "SELECT sum(status='done') AS n,sum(cost) AS cost FROM turns WHERE job=? AND kind='worker'",
       job.id,
     )!
+    const check = this.checks.of(job.id)
     const news = {
       job: job.id,
       name: job.name ?? undefined,
       status: this.phase(job),
+      check: check && this.checks.summary(check),
       lastWorked: worked ? localTime(worked, this.timezone) : undefined,
       runs: n || undefined,
       workerCost: cost === null ? (n ? 'Dashes has no record of it' : undefined) : `$${cost && cost.toFixed(cost < 0.1 ? 3 : 2)}`,
@@ -1089,6 +1202,7 @@ export class Coordinator {
     const details = {
       task: clip(job.objective, 2000),
       repeats: job.schedule ? describeSchedule(job.schedule) : undefined,
+      checkEvery: job.check_every ? describeSchedule({ every: job.check_every }) : undefined,
       urgent: job.urgent ? true : undefined,
       reminder: job.reminder ? true : undefined,
       tools: job.tools.length ? job.tools : undefined,
@@ -1121,8 +1235,10 @@ export class Coordinator {
     const onTool: ToolHandler = async (name, args) => {
       if (!open || signal.aborted) throw new Refusal('This turn is over, so nothing was done.')
       if (worker) {
-        made.report = parseReport(name, args)
-        return 'Report saved. You are done.'
+        const report = parseReport(name, args)
+        const every = this.checkPace(turn, report)
+        made.report = report
+        return `Report saved. ${every ? `Your check runs ${every} from now on. ` : ''}You are done.`
       }
       const call = parseMainCall(name, args)
       if (call.name === 'read_report') {
@@ -1193,6 +1309,17 @@ export class Coordinator {
     } finally {
       if (worker) this.running.delete(turn.job!)
     }
+  }
+
+  /** Refuses a check that cannot run, and says how often a good one will. */
+  private checkPace(turn: Turn, { check }: Report) {
+    if (!check) return undefined
+    const job = this.store.job(turn.job!)!
+    if (!job.schedule) throw new Refusal('This task does not repeat, so leave check out and call finish again.')
+    const every = check.every && parseEvery(check.every)
+    if (every && every < CHECK_SECONDS)
+      throw new Refusal(`A check can run ${describeSchedule({ every: CHECK_SECONDS })} at most. Call finish again.`)
+    return this.checks.describePace(job, this.checks.pace(job, every || undefined))
   }
 
   /** Whether a blank reply is worth another try. After a one-time task the owner is told right away instead. */
@@ -1311,8 +1438,9 @@ export class Coordinator {
 
   /** A repeating Job that is over becomes finished one-time work, so it can be asked about or set up again. */
   private end(job: Job) {
+    this.checks.drop(job.id)
     this.store.exec(
-      "UPDATE jobs SET schedule=NULL,due=?,state=CASE WHEN asked IS NULL THEN 'finished' ELSE state END WHERE id=?",
+      "UPDATE jobs SET schedule=NULL,check_every=NULL,found=NULL,due=?,state=CASE WHEN asked IS NULL THEN 'finished' ELSE state END WHERE id=?",
       NEVER,
       job.id,
     )
@@ -1332,6 +1460,7 @@ export class Coordinator {
     )
     if (waiting) db.exec('UPDATE jobs SET retry_at=? WHERE id=?', this.now(), job.id)
     else db.exec('UPDATE jobs SET asked=NULL WHERE id=?', job.id)
+    const newCheck = !!job.schedule && this.keepCheck(turn, job, report)
     if (worked && job.schedule && this.failing(job)) this.tell(`#${job.id} is working again.`, { job })
     // Most quiet runs stay local. One a day is looked at, because a wrong rule can stay quiet forever.
     const first = !db.one(
@@ -1340,9 +1469,29 @@ export class Coordinator {
       turn.id,
     )
     const lacking = report.needs?.some((tool) => !job.tools.includes(tool))
-    const unseen = this.lastSeen(job.id) <= this.now() - UNSEEN_MS
-    if (report.outcome !== 'quiet' || !job.schedule || report.over || turn.body || first || job.redos || lacking || unseen || this.checkOwed(job.id))
+    const seen = this.lastSeen(job.id)
+    // With a check there may be only one agent run a day, a little early, so that is the one to look at.
+    const unseen = seen <= this.now() - UNSEEN_MS || (!!this.checks.of(job.id) && dayPasses(seen, job.due))
+    if (report.outcome !== 'quiet' || !job.schedule || report.over || turn.body || first || newCheck || job.redos || lacking || unseen || this.checkOwed(job.id))
       db.queue('review', '', { job, report: turn.id })
+  }
+
+  /** Settles the Job's check after an agent run. Returns whether there is one that nobody has looked at. */
+  private keepCheck(turn: Turn, job: Job, { outcome, check, drop_check }: Report) {
+    const db = this.store
+    const old = this.checks.of(job.id)
+    // A question or a blocked run leaves what the check found for the next run.
+    if (!turn.body && outcome !== 'blocked') {
+      db.exec('UPDATE jobs SET found=NULL WHERE id=?', job.id)
+      this.checks.restart(job)
+    } else if (turn.body && job.found && !old?.unsaved) {
+      db.exec('UPDATE jobs SET retry_at=? WHERE id=?', this.now(), job.id)
+    }
+    if (drop_check) this.checks.drop(job.id)
+    if (!check) return false
+    const every = this.checks.pace(job, check.every && parseEvery(check.every) || undefined)
+    this.checks.save(job, check.command, check.rule, every)
+    return old?.command !== check.command || old.rule !== check.rule || old.every !== every
   }
 
   /** When the newest run that got a review ended, before a given one. A review that came to nothing does not count. */
@@ -1534,7 +1683,10 @@ export class Coordinator {
   private transact<T>(fn: () => T): T {
     this.cancelled.clear()
     const result = this.store.atomic(fn)
-    for (const id of this.cancelled) this.running.get(id)?.abort()
+    for (const id of this.cancelled) {
+      this.running.get(id)?.abort()
+      this.checking.get(id)?.abort()
+    }
     return result
   }
 

@@ -186,6 +186,21 @@ const attach = (folder: string, threadId: string) => {
   return { workspace: env.DASHES_PI_WORKSPACE_SOCKET!, tools: JSON.parse(env.DASHES_PI_PROFILE!).toolSocket as string }
 }
 
+test('a check uses the files of its Job but no T3 project', async () => {
+  const { runtime, runs } = harness(async () => {
+    throw new Error('No agent is needed')
+  })
+  const ran = await runtime.check({ jobId: '1', tools: ['browser'], command: 'false' }, never)
+  expect(ran).toMatchObject({ exitCode: 1, stdout: 'job-1' })
+  await ran.settle(false)
+  expect(runs[0]).toMatchObject({ job: 'job-1', image: 'browser' })
+  expect(runs[0].cancel).toHaveBeenCalled()
+  await (await runtime.check({ jobId: '1', tools: [], command: 'true' }, never)).settle(true)
+  expect(runs[1].image).toBe('plain')
+  expect(runs[1].checkpoint).toHaveBeenCalled()
+  expect(() => runtime.projectForJob('1')).toThrow('no sandbox open')
+})
+
 test('concurrent workers get separate sandboxes and tools, and report what was observed', async () => {
   const folders: Record<string, string> = { pa: slotA, pb: slotB }
   const { runtime, runs } = harness(async (input) => {

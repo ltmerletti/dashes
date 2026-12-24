@@ -88,7 +88,17 @@ export interface TurnResult {
   settle?(accepted: boolean): Promise<void>
 }
 
+export interface CheckResult {
+  exitCode: number
+  stdout: string
+  stderr: string
+  /** Call it exactly once. True saves the Job's files, false discards the changes. Rejects if they were not saved. */
+  settle(accepted: boolean): Promise<void>
+}
+
 export interface AgentRuntime {
   /** `onTool` is only called while the turn is running. */
   run(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult>
+  /** Runs one command in a Job's sandbox, without an agent. */
+  check(input: { jobId: string; tools: WorkerTool[]; command: string }, signal: AbortSignal): Promise<CheckResult>
 }

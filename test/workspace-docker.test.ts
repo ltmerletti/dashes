@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, test, vi } from 'vitest'
 import { dockerCli } from '../src/workspace/docker-cli.js'
 import { DockerWorkspace, type WorkspaceRun } from '../src/workspace/docker-workspace.js'
+import { SandboxRuntime } from '../src/sandbox/runtime.js'
 import { browserLimits } from '../src/service.js'
 import { egressProxySource } from '../src/workspace/egress-proxy.js'
 
@@ -714,6 +715,62 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 8080), Site).serve_forever()
       }
     } finally {
       await run.cancel()
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
+  test('a check left by a worker finds something once, and a failed one changes nothing', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'dashes-check-'))
+    const workspace = new DockerWorkspace({ stateDir, ...dockerOptions() })
+    const nobody = async () => {
+      throw new Error('No agent is needed')
+    }
+    const runtime = new SandboxRuntime(
+      { run: nobody },
+      {
+        home: stateDir,
+        mainFolder: stateDir,
+        slots: [],
+        helperSlots: [],
+        mainTools: [],
+        workerTools: [],
+        leadTools: [],
+        workspace,
+        browserWorkspace: workspace,
+      },
+    )
+    const check = async (command: string) => {
+      const ran = await runtime.check({ jobId: '1', tools: [], command }, new AbortController().signal)
+      await ran.settle(ran.exitCode === 0)
+      return ran
+    }
+    try {
+      const worker = await workspace.open('job-1')
+      await write(worker, 'models.json', '["ant-1", "bee-2"]')
+      await write(worker, 'seen.json', '["ant-1"]')
+      await write(
+        worker,
+        'check.py',
+        [
+          'import json, sys',
+          'seen, now = json.load(open("seen.json")), json.load(open(sys.argv[1]))',
+          'json.dump(now, open("seen.json", "w"))',
+          'if not now: sys.exit("the list is empty")',
+          'for name in now:',
+          '    if name not in seen: print("New model:", name)',
+        ].join('\n'),
+      )
+      await worker.checkpoint()
+
+      expect(await check('python3 check.py models.json')).toMatchObject({ exitCode: 0, stdout: 'New model: bee-2\n' })
+      // This one spoils its saved list before it fails, which must not be kept.
+      expect(await check('echo "[]" > none.json; python3 check.py none.json')).toMatchObject({
+        exitCode: 1,
+        stderr: 'the list is empty\n',
+      })
+      expect(await check('python3 check.py models.json')).toMatchObject({ exitCode: 0, stdout: '' })
+      expect((await readdir(stateDir)).filter((name) => name.endsWith('.lock'))).toEqual([])
+    } finally {
       await rm(stateDir, { recursive: true, force: true })
     }
   }, 60_000)
