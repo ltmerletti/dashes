@@ -3,6 +3,7 @@ import { startBackups } from './backup.js'
 import type { Channel } from './contracts.js'
 import type { Settings } from './config.js'
 import { Coordinator, type CoordinatorOptions } from './coordinator.js'
+import { startHeartbeat } from './ops/health.js'
 import { leadTools, mainTools, workerTools } from './protocol.js'
 import { SandboxRuntime } from './sandbox/runtime.js'
 import { Store } from './store.js'
@@ -120,6 +121,7 @@ export function createService(
   return {
     app,
     async serve(firstOffset, signal) {
+      const stopBeat = startHeartbeat(store)
       const stopped = new AbortController()
       const both = AbortSignal.any([signal, stopped.signal])
       await workspace.sweep()
@@ -145,6 +147,7 @@ export function createService(
         if (stopped.signal.aborted) throw stopped.signal.reason
       } finally {
         backups?.stop()
+        stopBeat()
         await app.stop(new T3Detach())
         await runtime.stop()
       }

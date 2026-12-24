@@ -9,6 +9,9 @@ import { ZodError, z } from 'zod'
 import { backup, restore } from './backup.js'
 import { pairing, privateDir, readPrivate, replacePrivate, savePrivate, settings } from './config.js'
 import { demo } from './demo.js'
+import { health } from './ops/health.js'
+import { serviceCommand } from './ops/service.js'
+import { update } from './ops/update.js'
 import { createService, t3Runtime } from './service.js'
 import { configure, findOnPath } from './setup.js'
 import { Store } from './store.js'
@@ -25,6 +28,9 @@ const help = `Dashes · one assistant you can text
   chat       Talk to Dashes in this terminal
   pair       Connect a Telegram bot
   run        Start the service on Telegram
+  service    Install, remove or check the background service
+  health     Check Dashes, Docker, T3 and disk space
+  update     Pull and build the latest version
   login      Sign in to T3 again
   inspect    Show recent turns and messages
   backup     Save state to the backups folder, or a chosen folder
@@ -165,6 +171,11 @@ function inspect(home: string) {
   }
 }
 
+function show(report: { ok: boolean; lines: string[] }) {
+  if (report.lines.length) console.log(report.lines.join('\n'))
+  if (!report.ok) process.exitCode = 1
+}
+
 async function serve(home: string, command: 'chat' | 'run', signal: AbortSignal) {
   const config = settings.parse(JSON.parse(readPrivate(home, 'config.json')))
   const { token, expiresAt } = signIn.parse(JSON.parse(readPrivate(home, 't3.json')))
@@ -205,15 +216,24 @@ async function serve(home: string, command: 'chat' | 'run', signal: AbortSignal)
 async function main([command, ...rest]: string[]) {
   process.umask(0o077)
   if (!command || command === '--help' || command === 'help') return console.log(help)
-  const commands = ['setup', 'check', 'chat', 'pair', 'run', 'login', 'inspect', 'backup', 'restore', 'demo']
-  const extra = command === 'backup' || command === 'restore' ? 1 : 0
-  if (rest.length > extra || (command === 'restore' && !rest.length) || !commands.includes(command))
+  const commands = ['setup', 'check', 'chat', 'pair', 'run', 'service', 'health', 'update', 'login', 'inspect', 'backup', 'restore', 'demo']
+  const [least, most] = { service: [1, 1], restore: [1, 1], backup: [0, 1] }[command] ?? [0, 0]
+  if (!commands.includes(command) || rest.length < least! || rest.length > most!)
     throw new Usage(help)
   if (command === 'demo') return demo()
   const home = privateDir()
   if (command === 'backup')
     return console.log((await backup(home, { folder: rest[0] && resolve(rest[0]) })).message)
   if (command === 'inspect') return inspect(home)
+  const report =
+    command === 'service'
+      ? await serviceCommand(home, rest[0])
+      : command === 'health'
+        ? await health(home)
+        : command === 'update'
+          ? await update(home)
+          : undefined
+  if (report) return show(report)
   if (['check', 'chat', 'run', 'login'].includes(command) && !existsSync(join(home, 'config.json')))
     throw new Usage('Run `dashes setup` first.')
 
