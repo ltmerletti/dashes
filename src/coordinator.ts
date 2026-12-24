@@ -1548,11 +1548,11 @@ export class Coordinator {
         return reports.length ? JSON.stringify(reports) : `Job ${call.args.job} has no reports yet.`
       }
       if (call.name === 'search_chat') {
-        const found = this.store.searchChat(call.args.words, turn.id).map(({ who, body, at, job }) => ({
+        const found = this.store.searchChat(call.args.words, turn.id).map(({ who, text, at, job }) => ({
           who,
           at: localTime(at, this.timezone),
           job: job ?? undefined,
-          text: clip(body, 800),
+          text,
         }))
         return found.length ? JSON.stringify(found) : 'Nothing in the chat has any of those words.'
       }
