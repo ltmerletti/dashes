@@ -43,6 +43,11 @@ node dist/cli.js run
 
 `node dist/cli.js demo` runs a scripted example without T3 or Docker.
 
+`node dist/cli.js backup [FOLDER]` saves the database, settings, Telegram pairing and Job files to `~/.local/state/dashes/backups` by default.
+Tokens and sign-ins are never included. `node dist/cli.js restore BACKUP` puts one back while Dashes is stopped, and moves the old state to a dated folder.
+Run `dashes login` and `dashes pair` again after a restore if sign-in or Telegram pairing is missing.
+`dashes run` makes one backup a day and keeps the last 7 daily and 4 weekly ones.
+
 ## Commands
 
 You can say all of this in your own words. "Make it every two hours" or "stop looking" works, and repeating jobs start as soon as you ask. If something fails, Dashes asks if you want it to try again and you can answer yes or no. If it wants to do something you didn't ask for that would cost money, contact someone or be hard to undo, it asks you first.
