@@ -247,18 +247,22 @@ describe('conversation', () => {
   it('can search the whole chat, also what the summary left out', async () => {
     let found: { who: string; text: string }[] = []
     let nothing = ''
+    let excerpt = ''
     const { ask, advance, turns } = setup(
       {
         owner: async (message, { call }) => {
           if (!message.startsWith('which')) return 'Noted, the blue one'
           found = JSON.parse(String(await call('search_chat', { words: ['TILE', 'blue', 'bathroom'] })))
           nothing = String(await call('search_chat', { words: ['100%'] }))
+          excerpt = JSON.parse(String(await call('search_chat', { words: ['Plumber', 'words'] })))[0].text
           return 'KX-2207'
         },
       },
       { maxMainTurns: 2 },
     )
     await ask('we took the tile KX-2207 for the bathroom')
+    await advance(MINUTE)
+    await ask(`${'so many words '.repeat(200)} the plumber is Ines ${'and more words '.repeat(200)}`)
     for (let i = 0; i < 9; i++) {
       await advance(MINUTE)
       await ask(`message ${i}`)
@@ -268,7 +272,9 @@ describe('conversation', () => {
     expect(turns.at(-1)!.context.recentMessages?.join() ?? '').not.toContain('KX-2207')
     // The best match comes first, and the question itself is not an answer.
     expect(found[0]).toMatchObject({ who: 'owner', text: 'we took the tile KX-2207 for the bathroom' })
-    expect(found).toHaveLength(11)
+    expect(found).toHaveLength(12)
+    expect(excerpt).toContain('the plumber is Ines')
+    expect(excerpt.length).toBeLessThan(810)
     expect(nothing).toBe('Nothing in the chat has any of those words.')
   })
 

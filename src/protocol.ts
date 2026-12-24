@@ -391,6 +391,7 @@ export function reviewPrompt(
       'found is what the check printed, which started this run. The report has to account for all of it.',
     context.corrections &&
       'corrections is what you sent earlier runs of this Job back for. If this run fell back into one of those mistakes, call send_back.',
+    'Your text is all they see. If they would want to open something you tell them about, such as a listing, a booking page or an article, put its link from the report in the text.',
     'If the report says that a login or key of the owner would get more, tell them once, in the same text: which source did not work, what it would add, any risk to their account, and that you carry on without it. If the site is in savedLogins, ask if this may use their login there. If not, say how to give a login: run "dashes logins add" and the site on the server, or text it here, which also passes it through the chat app and T3. You cannot take keys yet.',
     'If the report says that a site wants a code or a person to sign in, tell them which site and exactly what it asks for. They can text you a code.',
     !!context.report.pictures?.length &&
