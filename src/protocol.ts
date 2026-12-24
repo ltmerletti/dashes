@@ -60,24 +60,19 @@ const connections = z
   .max(10)
   .optional()
   .describe(
-    'Names from connections that the worker may read. Give one only when what the owner asked for needs it. A worker with a connection has no public web, which keeps what it reads from getting out. Giving it the browser as well undoes that and takes web_too.',
+    'Names from connections that the worker may read. Give one only when what the owner asked for needs it. A worker with a connection has no public web, which keeps what it reads from getting out. Giving it the browser as well undoes that.',
   )
-
-const webToo = z
-  .boolean()
-  .optional()
-  .describe('true only if the owner asked for something that is on the web and not in the account. Needed to give a worker both a connection and the browser.')
 
 const main = {
   start_task: {
     description:
       'Have a worker answer a question or do a piece of work once, now or at a set time.',
-    args: z.strictObject({ name, task, tools: toolbox, connections, web_too: webToo, logins, at: at.optional() }),
+    args: z.strictObject({ name, task, tools: toolbox, connections, logins, at: at.optional() }),
   },
   schedule_job: {
     description:
       'Watch something or do something regularly. Give either every or times, as often as the thing being watched really changes. If the owner wants it faster than every 5 minutes, give what they asked for, down to 1m: the worker then leaves a small script that Dashes runs that often, and an agent looks only when the script finds something. It is on as soon as you call this. If it has an end, such as a game or the last chapter of a guide, say so in task, and it ends by itself.',
-    args: z.strictObject({ name, task, tools: toolbox, connections, web_too: webToo, logins, ...cadence }),
+    args: z.strictObject({ name, task, tools: toolbox, connections, logins, ...cadence }),
   },
   remind: {
     description:
@@ -99,7 +94,7 @@ const main = {
   change_job: {
     description:
       'Change an existing Job, or make a finished one-time task repeat with its files kept. Give only what changes. tools, connections and logins each replace the whole list. every can be as short as in schedule_job. For a reminder, task is the new text.',
-    args: z.strictObject({ job, name: name.optional(), task: task.optional(), tools: toolbox, connections, web_too: webToo, logins, at: at.optional(), ...cadence }),
+    args: z.strictObject({ job, name: name.optional(), task: task.optional(), tools: toolbox, connections, logins, at: at.optional(), ...cadence }),
   },
   follow_up: {
     description: 'Ask the worker of a Job a further question, or give it more to do. It continues with the same files and notes. On a repeating Job this is one extra run and changes nothing about the schedule or the task.',
@@ -108,7 +103,7 @@ const main = {
       request: text(2000, 'What the owner wants to know or have done'),
       tools: toolbox,
       connections,
-      web_too: webToo,
+     
       logins,
       at: at.optional(),
     }),

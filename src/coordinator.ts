@@ -124,7 +124,6 @@ interface Work {
   task: string
   tools?: WorkerTool[]
   connections?: string[]
-  web_too?: boolean
   logins?: string[]
   schedule?: Schedule
   checkEvery?: number | null
@@ -232,6 +231,8 @@ export class Coordinator {
   private readonly checking = new Map<number, AbortController>()
   private readonly checks: Checks
   private readonly halt = new AbortController()
+  /** The turn that was last told why a worker should not have an account and the web. */
+  private warned?: number
   private readonly cancelled = new Set<number>()
   private closed = false
   private fault: unknown
@@ -609,7 +610,7 @@ export class Coordinator {
       if (repeat) return repeat.receipt
       if (past.length >= MAX_ACTIONS)
         throw new Refusal('That is enough changes for one message. Reply to the owner now.')
-      const { receipt, note, job } = this.perform(call)
+      const { receipt, note, job } = this.perform(call, turn.id)
       if (job !== undefined) this.store.exec('INSERT OR IGNORE INTO asks(job,turn) VALUES (?,?)', job, turn.id)
       this.store.exec(
         'INSERT INTO actions(turn,call,receipt,note) VALUES (?,?,?,?)',
@@ -653,11 +654,12 @@ export class Coordinator {
   }
 
   /** With both, a worker that is fooled by what it reads could send it out, so the main agent has to mean it. */
-  private keepApart(tools: WorkerTool[], connections: string[], meant?: boolean) {
-    if (!meant && tools.includes('browser') && connections.length)
-      throw new Refusal(
-        `Nothing was done. A worker that reads ${connections.join(' and ')} and has the browser could send out what it reads. Call again without the browser. Only if the owner asked for something that is on the web and not in the account, set web_too.`,
-      )
+  private keepApart(turn: number, tools: WorkerTool[], connections: string[]) {
+    if (!tools.includes('browser') || !connections.length || this.warned === turn) return
+    this.warned = turn
+    throw new Refusal(
+      `Nothing was done. A worker that reads ${connections.join(' and ')} and has the browser could send out what it reads. If the answer could be in the account, call again without the browser. Only if the owner asked for something that has to come from the web as well, such as the weather next to their calendar, make the same call again.`,
+    )
   }
 
   /** The connections a run gets. One the owner has removed is left out. */
@@ -735,7 +737,7 @@ export class Coordinator {
   }
 
   /** `job` is the one that the owner's message set up or changed. */
-  private perform(call: MainCall): { receipt: string; note: string; job?: number } {
+  private perform(call: MainCall, turn: number): { receipt: string; note: string; job?: number } {
     const db = this.store
     switch (call.name) {
       case 'control_job': {
@@ -757,7 +759,7 @@ export class Coordinator {
       }
       case 'start_task': {
         const at = this.when(call.args.at)
-        const id = this.create(call.args, at ?? this.now())
+        const id = this.create(turn, call.args, at ?? this.now())
         return this.started(id, at)
       }
       case 'remind': {
@@ -768,7 +770,7 @@ export class Coordinator {
         if (!schedule === (at === undefined))
           throw new Refusal('Give at for a single reminder, or every or times for one that repeats.')
         const due = at ?? this.firstRun(schedule!, 1)
-        const id = this.create({ name, task: text, schedule, urgent, reminder: true, again }, due)
+        const id = this.create(turn, { name, task: text, schedule, urgent, reminder: true, again }, due)
         return schedule ? this.repeats(id) : this.started(id, at)
       }
       case 'schedule_job': {
@@ -778,11 +780,11 @@ export class Coordinator {
             'Give every, like "4h", or times, like ["08:30"]. Use start_task for one-time work.',
           )
         const checkEvery = this.faster(call.args)
-        const id = this.create({ ...call.args, schedule, checkEvery }, this.firstRun(schedule))
+        const id = this.create(turn, { ...call.args, schedule, checkEvery }, this.firstRun(schedule))
         return this.repeats(id)
       }
       case 'change_job': {
-        const { job: id, name, task, tools, connections, web_too, logins, at: local, urgent } = call.args
+        const { job: id, name, task, tools, connections, logins, at: local, urgent } = call.args
         const job = this.find(id)
         if (job.state === 'stopped') throw new Refusal(`Job ${id} is stopped. Set up a new one instead.`)
         if (job.reminder && (tools?.length || connections?.length || logins?.length)) throw new Refusal('A reminder is only a text, so it has no tools.')
@@ -799,7 +801,7 @@ export class Coordinator {
         }
         if (!Object.keys(change).length && at === undefined) throw new Refusal('Say what should change.')
         if (tools || connections || logins)
-          this.keepApart(withBrowser(tools ?? job.tools, change.logins ?? job.logins), connections ?? job.connections, web_too)
+          this.keepApart(turn, withBrowser(tools ?? job.tools, change.logins ?? job.logins), connections ?? job.connections)
         if (schedule || job.schedule) {
           if (at !== undefined) throw new Refusal('at is only for one-time work. Use start_task for that.')
           this.apply(job, change)
@@ -818,7 +820,7 @@ export class Coordinator {
         return { receipt: note, note, job: id }
       }
       case 'follow_up': {
-        const { job: id, request, tools, connections = [], web_too, logins = [], at: local } = call.args
+        const { job: id, request, tools, connections = [], logins = [], at: local } = call.args
         const job = this.find(id)
         if (job.reminder) throw new Refusal(`Job ${id} is a reminder. Use start_task for work.`)
         const over = job.state === 'finished' || job.state === 'failed'
@@ -832,7 +834,7 @@ export class Coordinator {
         const sites = [...new Set([...job.logins, ...this.sites(logins)])]
         const all = withBrowser([...new Set([...job.tools, ...(tools ?? [])])], sites)
         const accounts = [...new Set([...job.connections, ...this.connected(connections)])]
-        if (tools?.length || connections.length || logins.length) this.keepApart(all, accounts, web_too)
+        if (tools?.length || connections.length || logins.length) this.keepApart(turn, all, accounts)
         // If it is busy, this waits until that run is done.
         db.exec(
           "UPDATE jobs SET state='active',tools=?,connections=?,logins=?,asked=?,retry_at=?,failures=0,wanted=? WHERE id=?",
@@ -864,7 +866,7 @@ export class Coordinator {
     }
   }
 
-  private create({ name, task, tools = [], connections = [], logins = [], schedule, checkEvery, urgent, reminder, again, web_too }: Work, due: number) {
+  private create(turn: number, { name, task, tools = [], connections = [], logins = [], schedule, checkEvery, urgent, reminder, again }: Work, due: number) {
     const db = this.store
     const { n } = db.one<{ n: number }>(
       "SELECT count(*) AS n FROM jobs WHERE state IN ('active','paused')",
@@ -872,7 +874,7 @@ export class Coordinator {
     if (n >= this.maxJobs)
       throw new Refusal(`There are already ${n} open Jobs, which is the limit. One has to be stopped first.`)
     const sites = this.sites(logins)
-    this.keepApart(withBrowser(tools, sites), connections, web_too)
+    this.keepApart(turn, withBrowser(tools, sites), connections)
     const { lastInsertRowid } = db.exec(
       "INSERT INTO jobs(name,objective,tools,connections,logins,state,schedule,check_every,urgent,reminder,again,due,wanted) VALUES (?,?,?,?,?,'active',?,?,?,?,?,?,?)",
       name,
