@@ -21,6 +21,8 @@ export interface Job {
   tools: WorkerTool[]
   /** What a review said to fix in the next run. */
   fix: string | null
+  /** The latest things reviews said to fix, for every later run. */
+  corrections: { at: number; text: string }[]
   /** Times in a row a review sent the work back. */
   redos: number
   /** Null for Jobs from before they had names. */
@@ -125,6 +127,8 @@ const migrations = [
   );
   CREATE INDEX turn_pictures ON pictures(turn);
   ALTER TABLE outbox ADD COLUMN picture INTEGER REFERENCES pictures(id);`,
+
+  `ALTER TABLE jobs ADD COLUMN corrections TEXT NOT NULL DEFAULT '[]';`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */
@@ -184,6 +188,7 @@ export class Store {
       ...job,
       schedule: job.schedule && JSON.parse(String(job.schedule)),
       tools: JSON.parse(String(job.tools)),
+      corrections: JSON.parse(String(job.corrections)),
     }))
   }
   job(id: number): Job | undefined {

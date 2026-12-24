@@ -104,6 +104,9 @@ const OWNER_RETRY_MS = [5_000, 30_000]
 /** Only there to end a turn that has gone wrong. */
 const MAX_ACTIONS = 100
 const MAX_REDOS = 2
+const MAX_CORRECTIONS = 5
+/** How long quiet runs of a Job can go by without the main agent looking at one. */
+const UNSEEN_MS = 24 * 60 * 60_000
 const MAX_MESSAGE = 4000
 const unfinished = "status IN ('queued','running','uncertain','needs_input')"
 const stuck = "status IN ('uncertain','needs_input')"
@@ -418,11 +421,15 @@ export class Coordinator {
       if (job.redos >= MAX_REDOS)
         throw new Refusal('It has been sent back enough. Tell the owner where it stands, or call stay_quiet.')
       const all = JSON.stringify([...new Set([...job.tools, ...tools])])
+      const asked = this.asked(turn)
+      // The worker may not write it down, so Dashes does. A question from the owner says nothing about later runs.
+      const corrections = asked ? job.corrections : [...job.corrections, { at: this.now(), text: fix }]
       this.store.exec(
-        'UPDATE jobs SET tools=?,fix=?,redos=redos+1,asked=coalesce(?,asked) WHERE id=?',
+        'UPDATE jobs SET tools=?,fix=?,corrections=?,redos=redos+1,asked=coalesce(?,asked) WHERE id=?',
         all,
         fix,
-        this.asked(turn) ?? null,
+        JSON.stringify(corrections.slice(-MAX_CORRECTIONS)),
+        asked ?? null,
         job.id,
       )
       this.rerun(job)
@@ -816,6 +823,12 @@ export class Coordinator {
       .map(({ body, started }) => ({ at: localTime(started, this.timezone), text: clip(body, 1500) }))
   }
 
+  /** What reviews said to fix, apart from the one that is being fixed now. */
+  private corrections({ corrections, fix }: Job) {
+    const kept = corrections.filter(({ text }) => text !== fix)
+    return kept.length ? kept.map(({ at, text }) => ({ at: localTime(at, this.timezone), text })) : undefined
+  }
+
   /** Photos from those messages, as files for the worker. */
   private ownerPictures(job: number) {
     return this.store
@@ -962,6 +975,7 @@ export class Coordinator {
       return workerPrompt({
         task: job.objective,
         fix: job.fix ?? undefined,
+        corrections: this.corrections(job),
         repeats: job.schedule ? describeSchedule(job.schedule) : undefined,
         lastRun: worked ? localTime(worked, timezone) : undefined,
         ownerSaid: this.ownerSaid(job.id),
@@ -1002,6 +1016,8 @@ export class Coordinator {
         ownerSaid: this.ownerSaid(job.id),
         waiting: this.awaited(turn),
         ending: this.ending(turn) || undefined,
+        quietRuns: this.quietRuns(turn),
+        corrections: this.corrections(job),
         asked: this.asked(turn),
         totals: this.totals(job.id),
         tools: job.tools,
@@ -1128,7 +1144,9 @@ export class Coordinator {
         if (turn.kind !== 'review') throw new Refusal('Use change_job or follow_up instead.')
         this.sendBack(turn, call.args.fix, call.args.tools)
         made.again = true
-        return 'Running it again now. You will get the new report. Text the owner only what is already worth knowing, or call stay_quiet.'
+        // Nobody is waiting for a scheduled run, so one text about the finished work is enough.
+        if (!this.awaited(turn)) made.quiet = true
+        return `Running it again now. You will get the new report. ${made.quiet ? 'Nothing is sent to the owner until then.' : 'Text the owner only what is already worth knowing, or call stay_quiet.'}`
       }
       if (turn.kind !== 'owner')
         throw new Refusal('Only the owner can ask for that. Tell them what you found and let them decide.')
@@ -1315,15 +1333,40 @@ export class Coordinator {
     if (waiting) db.exec('UPDATE jobs SET retry_at=? WHERE id=?', this.now(), job.id)
     else db.exec('UPDATE jobs SET asked=NULL WHERE id=?', job.id)
     if (worked && job.schedule && this.failing(job)) this.tell(`#${job.id} is working again.`, { job })
-    // Quiet runs stay local, except where the quality of the work is still in question.
+    // Most quiet runs stay local. One a day is looked at, because a wrong rule can stay quiet forever.
     const first = !db.one(
       "SELECT 1 FROM turns WHERE job=? AND kind='worker' AND status='done' AND id!=?",
       job.id,
       turn.id,
     )
     const lacking = report.needs?.some((tool) => !job.tools.includes(tool))
-    if (report.outcome !== 'quiet' || !job.schedule || report.over || turn.body || first || job.redos || lacking || this.checkOwed(job.id))
+    const unseen = this.lastSeen(job.id) <= this.now() - UNSEEN_MS
+    if (report.outcome !== 'quiet' || !job.schedule || report.over || turn.body || first || job.redos || lacking || unseen || this.checkOwed(job.id))
       db.queue('review', '', { job, report: turn.id })
+  }
+
+  /** When the newest run that got a review ended, before a given one. A review that came to nothing does not count. */
+  private lastSeen(job: number, before = NEVER) {
+    return (
+      this.store.one<{ at: number | null }>(
+        `SELECT max(runs.finished) AS at FROM turns JOIN turns AS runs ON runs.id=turns.report
+        WHERE turns.kind='review' AND turns.status NOT IN ('failed','skipped','stale') AND turns.job=? AND runs.id<?`,
+        job,
+        before,
+      )!.at ?? 0
+    )
+  }
+
+  /** How many quiet runs nobody looked at came before the one a review is about. */
+  private quietRuns(review: Turn) {
+    const seen = this.lastSeen(review.job!, review.report!)
+    if (!seen || this.awaited(review) || !this.nothingNew(review)) return undefined
+    return this.store.one<{ runs: number }>(
+      `SELECT count(*) AS runs FROM turns WHERE job=? AND kind='worker' AND status='done' AND id<? AND finished>?`,
+      review.job,
+      review.report,
+      seen,
+    )!.runs
   }
 
   private fail(turn: Turn, failure: Failure) {
