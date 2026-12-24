@@ -694,8 +694,8 @@ describe('one-time tasks', () => {
     await ask('more')
     const followUp = turns.filter((turn) => turn.kind === 'worker')[1]
     expect(followUp.context).toMatchObject({
-      task: 'Make a test file',
-      asked: 'Add totals',
+      task: 'Add totals',
+      earlierTask: 'Make a test file',
       handoff: 'see rows.csv',
     })
     expect(followUp.input.jobId).toBe('1')
@@ -874,7 +874,7 @@ describe('quality of the work', () => {
         return 'Checking'
       },
       worker: ({ call, context }) =>
-        finish(call, context.asked ? { ...quiet, summary: `Answer to ${context.asked}` } : quiet),
+        finish(call, context.earlierTask ? { ...quiet, summary: `Answer to ${context.task}` } : quiet),
       async review({ call, context }) {
         const refused = await call('stay_quiet', {}).then(() => false, () => true)
         return refused ? context.report.summary : undefined
@@ -888,7 +888,7 @@ describe('quality of the work', () => {
     expect(db.job(1)).toMatchObject({ objective: before.objective, due: before.due, asked: null })
     await advance(30 * MINUTE)
     const last = turns.filter((turn) => turn.kind === 'worker').at(-1)!
-    expect(last.context).not.toHaveProperty('asked')
+    expect(last.context).not.toHaveProperty('earlierTask')
     // The extra run only answered the question, so everything since the first run is still new.
     expect(last.context.lastRun).toBe('Mon 2026-01-05T10:00')
   })
@@ -903,8 +903,8 @@ describe('quality of the work', () => {
         return 'Checking'
       },
       async worker({ call, context }) {
-        if (!context.asked) await first.wait
-        return finish(call, context.asked ? { ...result, summary: 'The blue one' } : quiet)
+        if (!context.earlierTask) await first.wait
+        return finish(call, context.earlierTask ? { ...result, summary: 'The blue one' } : quiet)
       },
     })
     say(kind)
@@ -915,7 +915,7 @@ describe('quality of the work', () => {
     await app.drain()
     await ask('/status')
     expect(db.job(1)).toMatchObject({ state: kind === 'once' ? 'finished' : 'active', asked: null })
-    expect(turns.filter((turn) => turn.kind === 'worker').map((turn) => turn.context.asked)).toEqual([
+    expect(turns.filter((turn) => turn.kind === 'worker').map(({ context }) => context.earlierTask && context.task)).toEqual([
       undefined,
       'which is cheapest?',
     ])
@@ -1642,7 +1642,7 @@ describe('what a night of real use turned up', () => {
         await turn.call('follow_up', { job: 1, request: message })
         return 'Looking'
       },
-      worker: ({ call, context }) => finish(call, { ...(context.asked ? result : quiet), over }),
+      worker: ({ call, context }) => finish(call, { ...(context.earlierTask ? result : quiet), over }),
       review: ({ context }) => (context.ending ? 'The game is over' : 'Checked'),
     })
     await ask('watch')
@@ -1903,6 +1903,8 @@ describe('connections', () => {
   it('are offered to the main agent, and a Job reads only the ones it was given', async () => {
     const list: Record<string, string> = { gmail: 'Gmail', notion: 'Notion' }
     const refused: string[] = []
+    const receipts: string[] = []
+    let made: Record<string, string> = {}
     const { ask, turns, db, advance } = setup(
       {
         owner: async (message, { call, context }) => {
@@ -1912,12 +1914,12 @@ describe('connections', () => {
           refused.push(String(await call('find_connection', { words: ['fastmail'] })))
           const both = { name: 'B', task: 'Read it', connections: ['gmail'], tools: ['browser'] }
           await call('start_task', both).catch((error: Error) => refused.push(error.message))
-          await call('schedule_job', { name: 'Mail', task: 'Watch the mail', connections: ['gmail'], every: '1h' })
-          await call('start_task', both)
+          receipts.push(String(await call('schedule_job', { name: 'Mail', task: 'Watch the mail', connections: ['gmail'], every: '1h' })))
+          receipts.push(String(await call('start_task', both)))
           return 'On it'
         },
       },
-      { connections: { list: () => list } },
+      { connections: { list: () => list, commands: () => made } },
     )
     await ask('watch my mail')
     expect(refused[0]).toMatch(/no connection called work. There are gmail, notion/)
@@ -1927,6 +1929,13 @@ describe('connections', () => {
     const worker = turns.find(({ kind }) => kind === 'worker')!
     expect(worker.input.connections).toEqual(['gmail'])
     expect(worker.input.prompt).toContain('`mcp gmail`')
+    // Whoever uses an account first has a worker write commands for it, and is told so once.
+    expect(receipts.map((receipt) => receipt.includes('mcp gmail --save'))).toEqual([true, false])
+    expect(worker.context.commands).toBeUndefined()
+    made = { find: 'finds things' }
+    await advance(HOUR)
+    expect(turns.filter(({ kind }) => kind === 'worker').at(-1)!.context.commands).toEqual({ gmail: made })
+    expect(turns.filter(({ input }) => input.tools?.includes('browser')).every(({ context }) => !context.commands)).toBe(true)
     expect(worker.input.prompt).toContain('cannot reach the web')
     expect(db.job(1)!.connections).toEqual(['gmail'])
     // One that is gone is not promised to the next run.

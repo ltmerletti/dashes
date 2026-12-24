@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // Uses an MCP server from the shell, so its tool descriptions are only read when they are wanted.
-const { existsSync, rmSync } = require('node:fs')
+const { spawnSync } = require('node:child_process')
+const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
 const { createConnection, createServer } = require('node:net')
+const { tmpdir } = require('node:os')
+const { extname, join } = require('node:path')
 const { createInterface } = require('node:readline')
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js')
@@ -15,6 +18,8 @@ const usage = `mcp search WORDS          find servers in the public registry
 mcp SERVER                list its tools
 mcp SERVER TOOL           show what one tool takes
 mcp SERVER TOOL JSON      call it
+mcp SERVER COMMAND WORDS  run a command that an earlier job saved for a connection
+mcp SERVER --save         how to save one
 SERVER is a URL, a command in quotes, such as "npx -y PACKAGE", or the name of a connection you were given`
 
 const short = (text = '', max = 200) => {
@@ -66,9 +71,58 @@ function serve() {
   }).listen(SOCKET)
 }
 
+const LANGUAGES = { '.py': ['py', 'python3'], '.js': ['js', 'node'], '.sh': ['sh', 'bash'] }
+const saving = (server) => `mcp ${server} --save NAME FILE ABOUT
+Saves the script in FILE (.py, .js or .sh) for every later job with ${server}, which runs it as \`mcp ${server} NAME WORDS\`.
+ABOUT says what it prints and what WORDS can be, with an example. Saving under the same name replaces it.
+\`mcp ${server} --drop NAME\` removes one.
+
+A command does in one call what would take many, one after another. It fetches and the agent that runs it thinks. So a good one
+- works for any question about what is in ${server}. WORDS go to its own search as they are
+- opens everything the search found, several at the same time, with \`mcp ${server} TOOL JSON\`
+- prints it whole, newest first, with dates, names and IDs, and without repeats and technical fields
+- then lists other things that could hold a later change, such as those by the same people, one line each
+- stays under 40,000 characters, and says so when it leaves something out or finds nothing
+- stays quick when there are many thousands of things in there, so it searches for what it needs and never goes through all of it
+- stops with the error when a call fails, because that is not the same as finding nothing
+- never decides what matters: no scores, no flags and no lists of words, names or senders
+- is short, has no options, and holds nothing from the account itself
+Try the file on three different questions before you save it. Once it works, stop.`
+
+/** Runs a command from an earlier job. It gets the words as they were typed. */
+function runCommand({ language, script }, words) {
+  const [ending, [, program]] = Object.entries(LANGUAGES).find(([, [name]]) => name === language)
+  const folder = mkdtempSync(join(tmpdir(), 'command-'))
+  try {
+    const file = join(folder, `command${ending}`)
+    writeFileSync(file, script)
+    process.exitCode = spawnSync(program, [file, ...words], { stdio: 'inherit' }).status ?? 1
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+}
+
+async function useConnection(server, tool, words) {
+  if (tool === '--help' || tool === '-h') tool = undefined
+  if (tool === '--save') {
+    const [name, file, ...about] = words
+    if (!about.length) return console.log(saving(server))
+    const [language] = LANGUAGES[extname(file)] ?? []
+    if (!language) throw new Error('The file has to end in .py, .js or .sh.')
+    const save = { about: about.join(' '), language, script: readFileSync(file, 'utf8') }
+    return console.log((await askDashes({ server, tool: name, save })).text)
+  }
+  if (tool === '--drop') return console.log((await askDashes({ server, tool: words[0], drop: true })).text)
+  const json = words.length === 1 && words[0].trimStart().startsWith('{') ? words[0] : undefined
+  const { text, command } = await askDashes({ server, tool, args: json && JSON.parse(json) })
+  if (command) return runCommand(command, words)
+  if (words.length && !json) throw new Error(`${tool} is a tool, so give it JSON.\n${text}`)
+  console.log(text)
+}
+
 /** Asks Dashes. What comes back is not cut, so that a script can read it whole. */
-async function askDashes(server, tool, json) {
-  const request = JSON.stringify({ server, tool, args: json === undefined ? undefined : JSON.parse(json) })
+async function askDashes(question) {
+  const request = JSON.stringify(question)
   const send = () =>
     new Promise((resolve, reject) => {
       const socket = createConnection(SOCKET, () => socket.end(request))
@@ -79,14 +133,14 @@ async function askDashes(server, tool, json) {
     })
   for (let tries = 0; ; tries++) {
     try {
-      const { text, failed } = JSON.parse(await send())
-      if (failed) throw Object.assign(new Error(text), { answered: true })
-      return console.log(text)
+      const answer = JSON.parse(await send())
+      if (answer.failed) throw Object.assign(new Error(answer.text), { answered: true })
+      return answer
     } catch (error) {
       // It starts together with the run.
       if (error.answered) throw error
       if (tries >= (existsSync(SOCKET) ? 1 : 5))
-        throw new Error(`There is no connection called ${server} here. Say in your report what one would add.`)
+        throw new Error(`There is no connection called ${question.server} here. Say in your report what one would add.`)
       await new Promise((resolve) => setTimeout(resolve, 1000))
     }
   }
@@ -116,8 +170,9 @@ async function allTools(client) {
 async function main([server, tool, json, ...rest]) {
   if (server === '--serve') return serve()
   if (server === 'search' && tool) return search([tool, json, ...rest].filter(Boolean).join(' '))
-  if (!server || server === 'search' || server.startsWith('-') || rest.length) return console.log(usage)
-  if (/^[a-z][a-z0-9-]*$/.test(server)) return askDashes(server, tool, json)
+  if (!server || server === 'search' || server.startsWith('-')) return console.log(usage)
+  if (/^[a-z][a-z0-9-]*$/.test(server)) return useConnection(server, tool, json === undefined ? [] : [json, ...rest])
+  if (rest.length) return console.log(usage)
   const client = await connect(server)
   try {
     if (!tool) {

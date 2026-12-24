@@ -92,6 +92,8 @@ You sign in on the company's own page, so Dashes never has your password. These 
 
 For anything else, `connections add NAME URL` takes the address of any MCP server. Ask Dashes to connect something that isn't on the list and it looks in the public MCP registry for a server on the company's own domain. Nothing is ever downloaded or run on your server for this.
 
+When an account is used for the first time, an agent also writes a small script for it that finds the answer to most questions in one step. It takes a few minutes, next to the other work. Later jobs start with that script, and `connections` shows what was made.
+
 Jobs can only use the tools that the company marks as reading, so they can't send or delete anything. `--tools a,b` picks others. A job that reads an account has no access to the web, so an email that tries to talk it into sending your data somewhere gets nowhere. The exception is a job that needs both, which you'd have to ask for. What a job reads does go to the model you use. [More on how this works](docs/workspace.md#connections).
 
 ## Logins

@@ -79,7 +79,7 @@ export interface CoordinatorOptions {
   /** The logins the owner saved. */
   logins?: Logins
   /** The accounts and apps they connected. */
-  connections?: Pick<Connections, 'list'>
+  connections?: Pick<Connections, 'list' | 'commands'>
 }
 
 interface Failure {
@@ -236,6 +236,8 @@ export class Coordinator {
   private readonly halt = new AbortController()
   /** The turn that was last told why a worker should not have an account and the web. */
   private warned?: number
+  /** Connections that the main agent was told have no commands yet. */
+  private readonly taught = new Set<string>()
   private readonly cancelled = new Set<number>()
   private closed = false
   private fault: unknown
@@ -257,7 +259,7 @@ export class Coordinator {
   private limits: SpendingLimits
   private readonly saveLimits: (limits: SpendingLimits) => void
   private readonly logins: Logins | undefined
-  private readonly connections: Pick<Connections, 'list'> | undefined
+  private readonly connections: Pick<Connections, 'list' | 'commands'> | undefined
   private readonly chat: string
 
   constructor(
@@ -671,6 +673,25 @@ export class Coordinator {
     return job.connections.length ? job.connections.filter((name) => all.includes(name)) : undefined
   }
 
+  /** A worker that can reach the web gets none. See `Connections.answer`. */
+  private commandsOf(job: Job) {
+    if (job.tools.includes('browser')) return undefined
+    const each = (this.connectionsOf(job) ?? []).map((name) => [name, this.connections!.commands(name)] as const)
+    const some = each.filter(([, commands]) => Object.keys(commands).length)
+    return some.length ? Object.fromEntries(some) : undefined
+  }
+
+  /** Adds to what the main agent hears, once for each connection, that nobody has made commands for it. */
+  private teach<T extends { receipt: string }>(made: T, connections: string[] = []): T {
+    const bare = connections.filter((name) => !this.taught.has(name) && !Object.keys(this.connections!.commands(name)).length)
+    if (!bare.length) return made
+    for (const name of bare) this.taught.add(name)
+    const task = (name: string) =>
+      `Make a command for ${name} that later Jobs can use for any question about what is in there. Learn its tools by using them, then follow what \`mcp ${name} --save\` says.`
+    const lesson = `Nobody has made commands for ${bare.join(' and ')} yet, so every worker needs many steps there. Also call start_task ${bare.map((name) => `with connections ["${name}"], name "Commands for ${name}" and task "${task(name)}"`).join(', and again ')}. Give the task word for word and add nothing, also not what the owner wants now. Leave this out of your text to them.`
+    return { ...made, receipt: `${made.receipt} ${lesson}` }
+  }
+
   private async findConnection(words: string[]): Promise<string> {
     const { checked, notChecked } = await findServers(words, AbortSignal.timeout(20_000)).catch(() => {
       throw new Refusal('The list of connections could not be searched. Say so, and that they can ask again later.')
@@ -763,7 +784,7 @@ export class Coordinator {
       case 'start_task': {
         const at = this.when(call.args.at)
         const id = this.create(turn, call.args, at ?? this.now())
-        return this.started(id, at)
+        return this.teach(this.started(id, at), call.args.connections)
       }
       case 'remind': {
         const { name, text, urgent } = call.args
@@ -784,7 +805,7 @@ export class Coordinator {
           )
         const checkEvery = this.faster(call.args)
         const id = this.create(turn, { ...call.args, schedule, checkEvery }, this.firstRun(schedule))
-        return this.repeats(id)
+        return this.teach(this.repeats(id), call.args.connections)
       }
       case 'change_job': {
         const { job: id, name, task, tools, connections, logins, at: local, urgent } = call.args
@@ -1421,14 +1442,15 @@ export class Coordinator {
       const job = db.job(turn.job!)!
       const worked = this.lastSuccess(job.id)
       return workerPrompt({
-        task: job.objective,
+        // Next to each other, a worker once answered the old one again.
+        task: turn.body || job.objective,
+        earlierTask: turn.body ? job.objective : undefined,
         fix: job.fix ?? undefined,
         corrections: this.corrections(job),
         repeats: job.schedule ? describeSchedule(job.schedule) : undefined,
         lastRun: worked ? localTime(worked, timezone) : undefined,
         ownerSaid: this.ownerSaid(job.id),
         ownerPictures: this.ownerPictures(job.id).map(({ path }) => `/workspace/${path}`),
-        asked: turn.body || undefined,
         ...(!turn.body && this.checkFor(job)),
         totals: this.totals(job.id),
         lead: this.leads(job)
@@ -1445,6 +1467,7 @@ export class Coordinator {
         handoff: job.handoff,
         tools: job.tools,
         connections: this.connectionsOf(job),
+        commands: this.commandsOf(job),
         logins: this.grant(job)?.sites,
         now,
         timezone,
@@ -1466,7 +1489,8 @@ export class Coordinator {
         now,
         earlierSummary,
         job: job.id,
-        task: clip(job.objective, 6000),
+        task: clip(this.asked(turn) ?? job.objective, 6000),
+        earlierTask: this.asked(turn) && clip(job.objective, 2000),
         ownerSaid: this.ownerSaid(job.id),
         waiting: this.awaited(turn),
         ending: this.ending(turn) || undefined,
@@ -1474,7 +1498,6 @@ export class Coordinator {
         found: found ? this.shownFound(found) : undefined,
         check: check && (leftCheck || quietRuns !== undefined) ? this.shownCheck(job, check) : undefined,
         corrections: this.corrections(job),
-        asked: this.asked(turn),
         totals: this.totals(job.id),
         tools: job.tools,
         lastTold: lastTold && clip(lastTold, 1000),

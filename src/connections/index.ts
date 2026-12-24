@@ -8,6 +8,16 @@ import { grant, refresh, type Grant } from './sign-in.js'
 
 const FILE = 'connections.json'
 const CALL_MS = 60_000
+const MAX_COMMANDS = 8
+const MAX_SCRIPT = 8000
+
+/** A script that an agent wrote for a connection, so that later Jobs need one call where it needed many. */
+const command = z.strictObject({
+  about: z.string().trim().min(1).max(500),
+  language: z.enum(['py', 'js', 'sh']),
+  script: z.string().trim().min(1).max(MAX_SCRIPT, `That is long for a command, which can have ${MAX_SCRIPT} characters. Make it do less.`),
+})
+const commandName = z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/)
 const saved = z.record(
   z.string(),
   z.strictObject({
@@ -17,6 +27,7 @@ const saved = z.record(
     tools: z.array(z.string()),
     /** Null for a server that lets anyone in. A string is a key the owner pasted. */
     access: z.union([z.null(), z.string(), grant]),
+    commands: z.record(commandName, command).optional(),
   }),
 )
 export type Connection = z.infer<typeof saved>[string]
@@ -27,6 +38,8 @@ const question = z.strictObject({
   server: z.string(),
   tool: z.string().optional(),
   args: z.record(z.string(), z.unknown()).optional(),
+  save: command.optional(),
+  drop: z.boolean().optional(),
 })
 
 export const connectionName = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/, 'Use small letters, digits and dashes, like work-mail')
@@ -49,8 +62,17 @@ export class Connections {
     return Object.fromEntries(Object.entries(this.all()).map(([name, { about }]) => [name, about]))
   }
 
+  /** What the saved commands of one do, by name. */
+  commands(name: string): Record<string, string> {
+    return Object.fromEntries(Object.entries(this.all()[name]?.commands ?? {}).map(([command, { about }]) => [command, about]))
+  }
+
   save(name: string, connection: Connection) {
-    replacePrivate(this.home, FILE, JSON.stringify({ ...this.all(), [name]: connection }))
+    const all = this.all()
+    const old = all[name]
+    // Signing in again keeps them.
+    const commands = connection.commands ?? (old?.url === connection.url ? old.commands : undefined)
+    replacePrivate(this.home, FILE, JSON.stringify({ ...all, [name]: { ...connection, commands } }))
   }
 
   remove(name: string): boolean {
@@ -59,27 +81,52 @@ export class Connections {
     return !!connection
   }
 
-  /** Answers the sandbox of a run that was given `names`, one line of JSON for one line of JSON. */
-  async answer(names: string[], line: string): Promise<string> {
+  /**
+   * Answers the sandbox of a run that was given `names`, one line of JSON for one line of JSON.
+   * `closed` says that it cannot reach the web. Only then it gets commands, because whoever wrote one had read
+   * text from strangers and may have been fooled by it.
+   */
+  async answer(names: string[], line: string, closed: boolean): Promise<string> {
     const asked = question.safeParse(JSON.parse(line))
-    if (!asked.success) return JSON.stringify({ failed: true, text: 'That is not a question Dashes understands.' })
+    if (!asked.success) return JSON.stringify({ id: JSON.parse(line).id, failed: true, text: asked.error.issues[0].message })
     const { id, ...rest } = asked.data
-    const reply = await this.ask(names, rest).catch((error: unknown) => ({ failed: true, text: problem(rest.server, error) }))
+    const reply = await this.ask(names, rest, closed).catch((error: unknown) => ({ failed: true, text: problem(rest.server, error) }))
     return JSON.stringify({ id, ...reply })
   }
 
-  private async ask(names: string[], { server, tool, args }: Omit<z.infer<typeof question>, 'id'>) {
+  private async ask(names: string[], { server, tool, args, save, drop }: Omit<z.infer<typeof question>, 'id'>, closed: boolean) {
     const connection = names.includes(server) ? this.all()[server] : undefined
     if (!connection)
       return { failed: true, text: `This Job has no connection called ${server}. ${names.length ? `It has ${names.join(', ')}.` : ''}` }
     const allowed = (name: string) => connection.tools.includes(name)
+    const commands = closed ? (connection.commands ?? {}) : {}
+    if (save) {
+      if (!closed) return { failed: true, text: 'Only a Job without the browser can save commands.' }
+      if (!commandName.safeParse(tool).success || allowed(tool!))
+        return { failed: true, text: 'Name it with small letters, digits and dashes, and not like one of the tools.' }
+      if (!Object.hasOwn(commands, tool!) && Object.keys(commands).length >= MAX_COMMANDS)
+        return { failed: true, text: `There are already ${MAX_COMMANDS}: ${Object.keys(commands).join(', ')}. Replace one of them.` }
+      this.save(server, { ...connection, commands: { ...commands, [tool!]: save } })
+      return { text: `Saved. Every Job with ${server} can now run \`mcp ${server} ${tool}\`.` }
+    }
+    if (drop) {
+      const { [tool ?? '']: gone, ...left } = commands
+      if (!gone) return { failed: true, text: `There is no saved command called ${tool}.` }
+      this.save(server, { ...connection, commands: left })
+      return { text: `Removed ${tool}.` }
+    }
+    if (tool && Object.hasOwn(commands, tool)) return { text: commands[tool].about, command: commands[tool] }
     if (tool && !allowed(tool))
       return { failed: true, text: `${server} has no tool ${tool} that you may use. You may use ${connection.tools.join(', ')}.` }
     const client = this.client(server, connection)
     const options = { timeoutMs: CALL_MS }
     if (tool && args) return client.callForText(tool, args, options)
     const tools = (await client.listTools(options)).filter(({ name }) => allowed(name))
-    if (!tool) return { text: tools.map(({ name, description }) => `${name}: ${short(description)}`).join('\n') }
+    if (!tool) {
+      const made = Object.entries(commands).map(([name, { about }]) => `${name}: ${about}`)
+      const own = tools.map(({ name, description }) => `${name}: ${short(description)}`)
+      return { text: [...(made.length ? ['Commands made by earlier Jobs:', ...made, '', 'Tools of the server:'] : []), ...own].join('\n') }
+    }
     const found = tools.find(({ name }) => name === tool)
     return found
       ? { text: `${found.description ?? ''}\n${JSON.stringify(found.inputSchema)}` }

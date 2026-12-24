@@ -280,7 +280,7 @@ describe('a quick check', () => {
     await s.advance(5 * MINUTE)
     expect(s.db.job(1)!.found).toBe('row 12')
     await s.ask('how many?')
-    expect(s.runs()[2].context).toMatchObject({ asked: 'how many rows?' })
+    expect(s.runs()[2].context).toMatchObject({ task: 'how many rows?', earlierTask: 'Say when a row is added' })
     expect(s.runs()[2].context).not.toHaveProperty('found')
     expect(s.runs()[3].context).toMatchObject({ found: 'row 12' })
     expect(s.db.job(1)!.found).toBeNull()

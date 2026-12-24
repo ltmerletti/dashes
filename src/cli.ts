@@ -238,7 +238,10 @@ async function manageConnections(home: string, args: string[], signal: AbortSign
   const [action, name, address, ...rest] = positionals
   const connections = new Connections(home)
   if (!action) {
-    const mine = Object.entries(connections.list()).map(([name, about]) => `${name}: ${about}`)
+    const mine = Object.entries(connections.list()).map(([name, about]) => {
+      const made = Object.entries(connections.commands(name)).map(([command, does]) => `\n  ${command}: ${does}`)
+      return `${name}: ${about}${made.length ? `\n  Commands its jobs made:${made.join('')}` : ''}`
+    })
     console.log(mine.join('\n') || 'Nothing is connected yet.')
     return console.log(`\nYou can add ${known.map(({ name }) => name).join(', ')}, or any MCP server with \`dashes connections add NAME URL\`.`)
   }

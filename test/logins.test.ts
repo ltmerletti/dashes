@@ -153,7 +153,7 @@ describe('logins by text', () => {
     expect(remove).toHaveBeenCalledExactlyOnceWith('in-1', expect.any(AbortSignal))
     expect(sent[0]).toBe('Saved [password].')
     await say('hi')
-    expect(workers(turns).map((turn) => contextOf(turn).asked)).toEqual([undefined, 'Use [password]'])
+    expect(workers(turns).map((turn) => contextOf(turn).task)).toEqual(['Look up my orders with [password]', 'Use [password]'])
     const later = turns.slice(1).map(({ prompt }) => prompt).join()
     expect(later).toContain('look up my orders')
     for (const form of [PASSWORD, JSON.stringify(PASSWORD).slice(1, -1), 'tr0ub4dor']) {
@@ -217,7 +217,7 @@ describe('logins by text', () => {
     await say('orders')
     await say('it is 918273')
     const worker = workers(turns).at(-1)!
-    expect(contextOf(worker).asked).toContain('browse --login example.com')
+    expect(contextOf(worker).task).toContain('browse --login example.com')
     expect(worker.prompt).not.toContain('918273')
     expect(onDisk()).not.toContain('918273')
     const reply = logins.answer('1', worker.logins!, JSON.stringify({ ask: 'example.com' }))
