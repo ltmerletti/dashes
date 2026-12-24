@@ -78,9 +78,27 @@ After 40 turns the main agent writes itself a short summary and starts a new T3 
 
 Quiet hours, the model, the time limit and the spending and request limits are set in `~/.local/state/dashes/config.json`.
 
+## Email, calendars and other accounts
+
+"Read my email every few minutes and tell me if something needs me" works once the account is connected. Dashes uses the official server that the company runs for this, over a standard called MCP. Connect one on the server:
+
+```sh
+node dist/cli.js connections add gmail
+node dist/cli.js connections                 # list what is connected and what you can add
+node dist/cli.js connections remove gmail
+```
+
+You sign in on the company's own page, so Dashes never has your password. These are ready to add: Gmail, Google Calendar, Drive and Contacts, Fastmail, Notion, Linear, Todoist, TickTick, monday, ClickUp, Dropbox, Airtable, Stripe, Sentry and Vercel. Google first wants you to make an ID for Dashes, and the command says how.
+
+For anything else, `connections add NAME URL` takes the address of any MCP server. Ask Dashes to connect something that isn't on the list and it looks in the public MCP registry for a server on the company's own domain. Nothing is ever downloaded or run on your server for this.
+
+Jobs can only use the tools that the company marks as reading, so they can't send or delete anything. `--tools a,b` picks others. A job that reads an account has no access to the web, so an email that tries to talk it into sending your data somewhere gets nowhere. The exception is a job that needs both, which you'd have to ask for. What a job reads does go to the model you use. [More on how this works](docs/workspace.md#connections).
+
 ## Logins
 
-Some tasks need your account on a site. Save the login once on the server, and jobs you ask for something that needs it can sign in there:
+For a site that has no connection, a job can sign in with your username and password.
+
+Save the login once on the server, and jobs you ask for something that needs it can use it:
 
 ```sh
 node dist/cli.js logins add example.com

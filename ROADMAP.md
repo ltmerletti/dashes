@@ -43,7 +43,6 @@ This is a candidate for a Job-scoped tool if ordinary access is insufficient. Ch
 
 Built. Every repeating Job has a lead that keeps its notes, decides what is worth telling the main agent and has helpers for big runs. One-time tasks keep one worker. Next:
 
-- **Servers that need a sign-in.** `mcp` only reaches public ones. The owner should be able to approve a sign-in without the key reaching the worker.
 - **Showing what was read.** A report says what was read in full, but that is the agent's word. Dashes could list the files and pages it saw opened.
 
 ### Future context and memory options
