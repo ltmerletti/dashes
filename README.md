@@ -10,7 +10,7 @@ Dashes, T3 Code and the agents all run on a server that stays on, so jobs keep g
 
 ## Setup
 
-Install Dashes on the server that runs T3 Code. You need Node 22.18, T3 Code 0.1.17, Docker 27.1, and Pi 1.10 or OpenCode 2.6.7, or newer. The tests pass on Linux, but the whole thing has only been run on macOS so far.
+Install Dashes on the server that runs T3 Code. You need Node 22.18, T3 Code 0.1.17, Docker 27.1, and Pi 1.10 or OpenCode 2.6.7, or newer. It runs on Linux and macOS.
 
 ```sh
 npx --yes pnpm@10.34.9 install --frozen-lockfile

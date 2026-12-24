@@ -459,7 +459,7 @@ interface Machine {
 const closed = ({ tools, connections }: Machine) => !!connections && !tools.includes('browser')
 const machine = (context: Machine) =>
   closed(context)
-    ? 'You have a Linux machine with a shell, Python and Node. It cannot reach the web, so that nothing you read can make it send something out.'
+    ? 'You have a Linux machine with a shell, Python and Node. It cannot reach the web, so that nothing you read can make it send something out. For a chart, write an SVG and turn it into a PNG with `rsvg-convert`. For a PDF, use reportlab. Pillow and the DejaVu fonts are there too.'
     : 'You have a Linux machine with a shell, curl, Python and Node, and it reaches the public web.'
 
 const connected = (names: string[]) =>

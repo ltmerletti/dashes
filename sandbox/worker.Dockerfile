@@ -13,6 +13,7 @@ RUN apk add --no-cache \
       curl=8.23.0-r0 \
       diffutils=3.12-r0 \
       findutils=4.10.0-r1 \
+      font-dejavu=2.37-r6 \
       gawk=5.3.2-r2 \
       git=2.54.1-r0 \
       grep=3.12-r0 \
@@ -23,6 +24,7 @@ RUN apk add --no-cache \
       npm=11.12.1-r0 \
       patch=2.8.1-r0 \
       procps-ng=4.0.6-r0 \
+      rsvg-convert=2.62.3-r0 \
       sed=4.9-r2 \
       tar=1.35-r5 \
       unzip=6.0-r16 \
@@ -31,6 +33,9 @@ RUN apk add --no-cache \
     && adduser -u 1000 -S -D -G worker -h /workspace -s /bin/sh worker \
     && mkdir -p /workspace \
     && chown 1000:1000 /workspace
+
+# For charts and PDFs, with rsvg-convert and a font. A worker that reads an account has no web to get them from.
+RUN pip install --no-cache-dir --only-binary :all: pillow==13.0.0 reportlab==5.2.0
 
 COPY --from=node /opt/mcp/node_modules /opt/mcp/node_modules
 COPY mcp/mcp.js /opt/mcp/
