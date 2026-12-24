@@ -80,19 +80,34 @@ Quiet hours, the model, the time limit and the spending and request limits are s
 
 ## Email, calendars and other accounts
 
-"Read my email every few minutes and tell me if something needs me" works once the account is connected. Dashes uses the official server that the company runs for this, over a standard called MCP. Connect one on the server:
+Ask for what you want, and connect the account when it comes up:
+
+> **You:** can you read my gmail and tell me when the makerspace opens?
+> **Dashes:** Sure, you can sign in with the link that follows.
+> **You:** *tap the link, sign in, allow it*
+> **Dashes:** Your makerspace opens Saturday February 6, 11 AM to 3 PM.
+
+Dashes uses the official server that the company runs for this, over a standard called MCP. You sign in on the company's own page, so Dashes never has your password. These are ready to connect: Gmail, Google Calendar, Drive and Contacts, Fastmail, Notion, Linear, Todoist, TickTick, monday, ClickUp, Dropbox, Airtable, Stripe, Sentry and Vercel. For anything else, Dashes looks in the public MCP registry for a server on the company's own domain. Nothing is ever downloaded or run on your server for this.
+
+Google first wants you to make an ID for Dashes. Dashes texts you the steps, and you send back the ID and its secret once.
+
+After you sign in, the company sends your phone back to your server, which needs an https address for that. With Tailscale, turn on HTTPS certificates in its [DNS settings](https://login.tailscale.com/admin/dns), and run this once on the server:
 
 ```sh
-node dist/cli.js connections add gmail
-node dist/cli.js connections                 # list what is connected and what you can add
-node dist/cli.js connections remove gmail
+tailscale serve --bg --https=443 --set-path=/dashes http://127.0.0.1:3774
 ```
 
-You sign in on the company's own page, so Dashes never has your password. These are ready to add: Gmail, Google Calendar, Drive and Contacts, Fastmail, Notion, Linear, Todoist, TickTick, monday, ClickUp, Dropbox, Airtable, Stripe, Sentry and Vercel. Google first wants you to make an ID for Dashes, and the command says how.
+Only your own devices can open it. Without it you still get a link, but the last page doesn't load, and you send its address to Dashes instead.
 
-For anything else, `connections add NAME URL` takes the address of any MCP server. Ask Dashes to connect something that isn't on the list and it looks in the public MCP registry for a server on the company's own domain. Nothing is ever downloaded or run on your server for this.
+When an account is used for the first time, an agent also writes a small script for it that finds the answer to most questions in one step. It takes a few minutes, next to the other work. Later jobs start with that script.
 
-When an account is used for the first time, an agent also writes a small script for it that finds the answer to most questions in one step. It takes a few minutes, next to the other work. Later jobs start with that script, and `connections` shows what was made.
+You can also do this on the server:
+
+```sh
+node dist/cli.js connections                 # list what is connected, and what you can add
+node dist/cli.js connections add gmail       # or: add NAME URL, for any MCP server
+node dist/cli.js connections remove gmail
+```
 
 Jobs can only use the tools that the company marks as reading, so they can't send or delete anything. `--tools a,b` picks others. A job that reads an account has no access to the web, so an email that tries to talk it into sending your data somewhere gets nowhere. The exception is a job that needs both, which you'd have to ask for. What a job reads does go to the model you use. [More on how this works](docs/workspace.md#connections).
 

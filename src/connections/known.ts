@@ -9,17 +9,18 @@ export interface Known {
   scope?: string
   /** Extra parts of the sign-in address that this company needs to keep a sign-in alive. */
   params?: Record<string, string>
-  /** Set if the company wants the owner to make an ID for Dashes first. */
-  client?: string
+  /** What the owner has to do first, if the company wants them to make an ID for Dashes. `back` is an https address to register. */
+  client?(back?: string): string
 }
 
 const google = {
   by: 'Google',
   params: { access_type: 'offline', prompt: 'consent' },
-  client: `Google wants you to make an ID for Dashes first. It takes about two minutes:
-  1. Open https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp&clientType=desktop&isAgent=true
-  2. Pick or make a project, call the client Dashes, and choose Desktop app if it asks for a type.
-  3. Continue, then copy the client ID and the client secret it shows.`,
+  client: (back?: string) => `Google first wants you to make an ID for Dashes. It takes about two minutes, and it covers Gmail, Calendar, Drive and Contacts.
+1. Open https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp&clientType=${back ? 'web' : 'desktop'}&isAgent=true
+2. Pick or make a project and call the client Dashes.
+3. ${back ? `Under Authorized redirect URIs add ${back}` : 'Choose Desktop app if it asks for a type'}
+4. Continue, then copy the client ID and the client secret it shows.`,
 }
 const readonly = (...names: string[]) => names.map((name) => `https://www.googleapis.com/auth/${name}`).join(' ')
 

@@ -3,7 +3,7 @@ import { createServer, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { z } from 'zod'
 
-const CALLBACK_PATH = '/callback'
+export const CALLBACK_PATH = '/callback'
 /** OAuth error codes that are safe to repeat. Any other text could carry a secret back to us. */
 const OAUTH_ERRORS = [
   'access_denied',
@@ -141,7 +141,7 @@ export function readAddress(name: string, address: string, state: string, server
   return result
 }
 
-function readCallback(name: string, params: URLSearchParams, state: string, server: Issuer): string | SignInError {
+export function readCallback(name: string, params: URLSearchParams, state: string, server: Issuer): string | SignInError {
   const returned = params.getAll('state')
   if (returned.length !== 1 || !sameText(returned[0], state)) {
     return new SignInError('state_mismatch', 'The browser returned from a different sign-in')
@@ -167,7 +167,7 @@ function sameText(left: string, right: string): boolean {
   return timingSafeEqual(digest(left), digest(right))
 }
 
-function page(response: ServerResponse, status: number, text: string): void {
+export function page(response: ServerResponse, status: number, text: string): void {
   response
     .writeHead(status, {
       'content-type': 'text/plain; charset=utf-8',
@@ -179,7 +179,7 @@ function page(response: ServerResponse, status: number, text: string): void {
     .end(text)
 }
 
-function close(http: Server): void {
+export function close(http: Server): void {
   http.close()
   // Browsers hold spare connections open, which would keep the process alive.
   http.closeAllConnections()

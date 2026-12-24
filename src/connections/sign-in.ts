@@ -30,6 +30,8 @@ interface SignInOptions {
   askClient(): Promise<Client>
   /** Shows the address. A browser on another machine ends on a page that does not load: return its address. */
   onUrl(url: string): Promise<string | undefined>
+  /** Where the browser comes back to. Left out, that is a port of this machine. */
+  listen?: typeof listen
   signal: AbortSignal
 }
 
@@ -116,7 +118,7 @@ export async function signInTo(options: SignInOptions): Promise<Grant | undefine
   const verifier = randomBytes(32).toString('base64url')
   let callback: Callback | undefined
   try {
-    const { redirectUri, code } = (callback = await listen(name, state, server))
+    const { redirectUri, code } = (callback = await (options.listen ?? listen)(name, state, server))
     const client = server.registration_endpoint
       ? await http
           .json(registration, server.registration_endpoint, {

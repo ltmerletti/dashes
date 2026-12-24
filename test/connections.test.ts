@@ -103,7 +103,7 @@ describe('connections', () => {
     expect(stored.refreshToken).not.toBe(access!.refreshToken)
     server.seen.refuse = true
     connections.save('mail', { url: server.url, about: 'Email', tools: ['search'], access: expired })
-    expect(await ask(search)).toMatchObject({ failed: true, text: expect.stringContaining('dashes connections add mail') })
+    expect(await ask(search)).toMatchObject({ failed: true, text: expect.stringContaining('ask you for a new link') })
   })
 
   it('says so when a server drops the sign-in', async () => {
@@ -134,7 +134,7 @@ describe('the list of servers', () => {
     )
     vi.stubGlobal('fetch', fetched)
     expect((await findServers(['Gmail'], never)).checked).toEqual([
-      { name: 'gmail', runBy: 'Google', about: 'Gmail: search and read email', connect: 'dashes connections add gmail' },
+      { name: 'gmail', runBy: 'Google', about: 'Gmail: search and read email' },
     ])
     expect((await findServers(['email'], never)).checked?.map(({ name }) => name)).toEqual(['gmail', 'fastmail'])
     expect(fetched).not.toHaveBeenCalled()

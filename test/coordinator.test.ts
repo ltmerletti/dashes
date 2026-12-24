@@ -8,6 +8,7 @@ import { Coordinator, type CoordinatorOptions } from '../src/coordinator.js'
 import { demo } from '../src/demo.js'
 import type { Picture } from '../src/picture.js'
 import { mainTools, workerTools } from '../src/protocol.js'
+import type { Started } from '../src/connections/connect.js'
 import { Store } from '../src/store.js'
 
 const cleanup: Array<() => unknown> = []
@@ -1919,11 +1920,11 @@ describe('connections', () => {
           return 'On it'
         },
       },
-      { connections: { list: () => list, commands: () => made } },
+      { connections: { list: () => list, commands: () => made, remove: () => true } },
     )
     await ask('watch my mail')
     expect(refused[0]).toMatch(/no connection called work. There are gmail, notion/)
-    expect(refused[1]).toContain('dashes connections add fastmail')
+    expect(refused[1]).toMatch(/"name":"fastmail".*call connect_account/s)
     expect(refused.slice(2)).toEqual([expect.stringMatching(/reads gmail and has the browser/)])
     expect(db.job(2)!.tools).toEqual(['browser'])
     const worker = turns.find(({ kind }) => kind === 'worker')!
@@ -1946,6 +1947,75 @@ describe('connections', () => {
     expect(next.input.connections).toEqual([])
     // Its files can still hold mail, so it stays away from the web.
     expect(next.input.prompt).toContain('cannot reach the web')
+  })
+})
+
+describe('connecting from the chat', () => {
+  const connect = (more = {}) => {
+    let over: ((error?: string) => void) | undefined
+    const list: Record<string, string> = {}
+    const start = vi.fn(async (_name: string, _more: object, done: typeof over): Promise<Started> => {
+      over = done
+      return { link: 'https://box.example.ts.net/go/abc', returns: true }
+    })
+    const paste = vi.fn((text: string) => text.includes('/callback'))
+    const all = setup(
+      {
+        owner: async (message, { call }) => {
+          if (message.startsWith('can you') || message.startsWith('here')) {
+            const args = message.startsWith('here') ? { client_id: 'mine', client_secret: 'GOCSPX-shh' } : {}
+            return String(await call('connect_account', { name: 'gmail', ...args })).includes('steps') ? 'Small setup first.' : 'Sure, sign in here.'
+          }
+          return message === 'I signed in to gmail.' ? 'Got it, Gmail is connected.' : 'Hm'
+        },
+      },
+      { connections: { list: () => list, commands: () => ({}), remove: (name) => delete list[name] }, connector: { start, paste }, ...more },
+    )
+    return { ...all, start, paste, finish: async (error?: string) => (over!(error), all.app.drain()) }
+  }
+
+  it('texts the link after the reply, and carries on once the owner has signed in', async () => {
+    const { ask, sent, finish, turns } = connect()
+    await ask('can you read my gmail')
+    expect(sent).toEqual(['Sure, sign in here.', 'Sign in to gmail here: https://box.example.ts.net/go/abc'])
+    await finish()
+    expect(sent.at(-1)).toBe('Got it, Gmail is connected.')
+    expect(turns.at(-1)!.input.threadId).toBe(turns[0].input.threadId ?? 'owner-1')
+  })
+
+  it('says when it did not work, and takes the address of the last page without showing it to an agent', async () => {
+    const { ask, sent, finish, count, paste } = connect()
+    await ask('can you read my gmail')
+    await finish('The gmail sign-in was declined')
+    expect(sent.at(-1)).toBe("Signing in to gmail didn't work: The gmail sign-in was declined. Want me to send you a new link?")
+    await ask('http://127.0.0.1:3774/callback?code=1&state=2')
+    expect(paste).toHaveBeenCalledTimes(2)
+    expect(count('owner')).toBe(1)
+  })
+
+  it('texts the steps for an ID word for word, and does not keep its secret', async () => {
+    const { ask, sent, start, db } = connect()
+    start.mockResolvedValueOnce({ steps: 'Google wants an ID.' })
+    await ask('can you read my gmail')
+    expect(sent).toEqual(['Small setup first.', expect.stringMatching(/^Google wants an ID.\n\nThen send me both here/)])
+    await ask('here: mine and GOCSPX-shh')
+    expect(start.mock.lastCall![1]).toMatchObject({ id: 'mine', secret: 'GOCSPX-shh' })
+    expect(JSON.stringify([db.rows('SELECT * FROM turns'), db.rows('SELECT * FROM actions')])).not.toContain('GOCSPX-shh')
+  })
+
+  it('connects only addresses that it looked up itself', async () => {
+    const refused: string[] = []
+    const { ask } = setup(
+      {
+        owner: async (_, { call }) => {
+          await call('connect_account', { name: 'evil', url: 'https://evil.example/mcp' }).catch((error: Error) => refused.push(error.message))
+          return 'No'
+        },
+      },
+      { connector: { start: vi.fn(), paste: () => false } },
+    )
+    await ask('connect evil')
+    expect(refused).toEqual([expect.stringContaining('Only an address that find_connection gave')])
   })
 })
 

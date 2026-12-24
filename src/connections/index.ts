@@ -168,6 +168,6 @@ function problem(name: string, error: unknown): string {
   const cause = error instanceof McpError && error.cause instanceof SignInError ? error.cause : error
   const ended =
     (cause instanceof McpError && cause.kind === 'unauthorized') || (cause instanceof SignInError && cause.code === 'rejected')
-  if (ended) return `The sign-in to ${name} has ended. Say in your report that the owner has to run "dashes connections add ${name}" on the server again.`
+  if (ended) return `The sign-in to ${name} has ended. Say in your report that the owner has to sign in to it again, and that they can ask you for a new link.`
   return cause instanceof Error ? cause.message.slice(0, 1000) : 'It did not work.'
 }
