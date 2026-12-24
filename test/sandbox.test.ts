@@ -286,7 +286,7 @@ test('files in a report come out as they are, under their own names', async () =
   const { runtime } = harness(async () => {
     const at = attach(slotA, 't1')
     const finish = (path: string) =>
-      callTool(at.tools, 't1', 'finish', { outcome: 'result', summary: 'Made it', files: [{ path, caption: 'The sheet' }] })
+      callTool(at.tools, 't1', 'finish', { outcome: 'result', summary: 'Made it', files: [{ path, caption: 'The sheet', asked: 'a sheet' }] })
     await expect(finish('gone.pdf')).rejects.toThrow(/Could not read the file gone.pdf: no such file/)
     await expect(finish('empty.pdf')).rejects.toThrow(/empty.pdf is empty/)
     await finish('/workspace/out/sheet.pdf')

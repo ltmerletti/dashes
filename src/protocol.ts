@@ -60,19 +60,24 @@ const connections = z
   .max(10)
   .optional()
   .describe(
-    'Names from connections that the worker may read. Give one only when what the owner asked for needs it. A worker with a connection has no public web, which keeps what it reads from getting out. Giving it the browser as well undoes that, so do so only when the owner asked for something from the web too.',
+    'Names from connections that the worker may read. Give one only when what the owner asked for needs it. A worker with a connection has no public web, which keeps what it reads from getting out. Giving it the browser as well undoes that and takes web_too.',
   )
+
+const webToo = z
+  .boolean()
+  .optional()
+  .describe('true only if the owner asked for something that is on the web and not in the account. Needed to give a worker both a connection and the browser.')
 
 const main = {
   start_task: {
     description:
       'Have a worker answer a question or do a piece of work once, now or at a set time.',
-    args: z.strictObject({ name, task, tools: toolbox, connections, logins, at: at.optional() }),
+    args: z.strictObject({ name, task, tools: toolbox, connections, web_too: webToo, logins, at: at.optional() }),
   },
   schedule_job: {
     description:
       'Watch something or do something regularly. Give either every or times, as often as the thing being watched really changes. If the owner wants it faster than every 5 minutes, give what they asked for, down to 1m: the worker then leaves a small script that Dashes runs that often, and an agent looks only when the script finds something. It is on as soon as you call this. If it has an end, such as a game or the last chapter of a guide, say so in task, and it ends by itself.',
-    args: z.strictObject({ name, task, tools: toolbox, connections, logins, ...cadence }),
+    args: z.strictObject({ name, task, tools: toolbox, connections, web_too: webToo, logins, ...cadence }),
   },
   remind: {
     description:
@@ -94,7 +99,7 @@ const main = {
   change_job: {
     description:
       'Change an existing Job, or make a finished one-time task repeat with its files kept. Give only what changes. tools, connections and logins each replace the whole list. every can be as short as in schedule_job. For a reminder, task is the new text.',
-    args: z.strictObject({ job, name: name.optional(), task: task.optional(), tools: toolbox, connections, logins, at: at.optional(), ...cadence }),
+    args: z.strictObject({ job, name: name.optional(), task: task.optional(), tools: toolbox, connections, web_too: webToo, logins, at: at.optional(), ...cadence }),
   },
   follow_up: {
     description: 'Ask the worker of a Job a further question, or give it more to do. It continues with the same files and notes. On a repeating Job this is one extra run and changes nothing about the schedule or the task.',
@@ -103,6 +108,7 @@ const main = {
       request: text(2000, 'What the owner wants to know or have done'),
       tools: toolbox,
       connections,
+      web_too: webToo,
       logins,
       at: at.optional(),
     }),
@@ -226,6 +232,7 @@ const worker = {
             z.strictObject({
               path: text(1024, 'A file in /workspace of at most 10 MB. Give it a name the owner would understand'),
               caption: text(200, 'What it is, in a few words'),
+              asked: text(300, 'The words from ownerSaid that ask for a file like this, copied exactly. If there are none, do not send it'),
             }),
           )
           .max(3)
@@ -364,7 +371,7 @@ export function ownerPrompt(context: Record<string, unknown> & { ownerMessage: s
     'Ask first only when you would go beyond what they asked for and it would spend money, contact someone, share something private or be hard to undo. Say what you want to do and ask if you can go ahead. A plain yes is enough.',
     context.spending !== undefined &&
       'spending is what everything cost today, you included, and the limits in dollars a day. At a limit, scheduled work waits until the next day, while chat and what the owner asks for right then still run. If an amount says "at list price", the owner has a subscription that covers it, so say it is what it would have cost.',
-    'connections are accounts and apps of the owner that a worker can read once you give its Job the name. Use one before a login, the browser or the web. If they want something from an account that is not there, call find_connection right away and tell them what it found, without asking for a password. A login in the browser is only for sites that have no connection, and never for email.',
+    'connections are accounts and apps of the owner that a worker can read once you give its Job the name. Use one before a login, the browser or the web. A question about something of their own, such as a project, a booking, an order or someone they know, belongs there even if they do not mention the account, and a guess at what they mean is no answer. If they want something from an account that is not there, call find_connection right away and tell them what it found, without asking for a password. A login in the browser is only for sites that have no connection, and never for email.',
     'If the owner sends a login, save it with save_login, then carry on with what they want it for.',
     context.pictures !== undefined &&
       'pictures are numbers of photos the owner sent with this message. Look at them with look_at before you answer. A Job you set up or change now gets copies.',
@@ -454,7 +461,7 @@ interface Machine {
   connections?: string[]
 }
 /** Whether it has no way to the web. See `closedWorkspace`. */
-const closed = ({ tools, connections }: Machine) => !!connections?.length && !tools.includes('browser')
+const closed = ({ tools, connections }: Machine) => !!connections && !tools.includes('browser')
 const machine = (context: Machine) =>
   closed(context)
     ? 'You have a Linux machine with a shell, Python and Node. It cannot reach the web, so that nothing you read can make it send something out.'

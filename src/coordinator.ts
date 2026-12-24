@@ -124,6 +124,7 @@ interface Work {
   task: string
   tools?: WorkerTool[]
   connections?: string[]
+  web_too?: boolean
   logins?: string[]
   schedule?: Schedule
   checkEvery?: number | null
@@ -487,7 +488,8 @@ export class Coordinator {
 
   /**
    * The one change a review can make: the same work again, in the same sandbox, with a note and maybe a
-   * tool. Letting a report lead to it is safe while no tool reaches more than the worker already could.
+   * tool. Letting a report lead to it is safe while no tool reaches more than the worker already could,
+   * so a worker that reads an account of the owner gets no browser this way.
    */
   private sendBack(turn: Turn, fix: string, tools: WorkerTool[] = []) {
     this.transact(() => {
@@ -495,6 +497,8 @@ export class Coordinator {
       if (!this.current(turn)) throw new Refusal('This Job has changed since, so nothing was done.')
       if (job.redos >= MAX_REDOS)
         throw new Refusal('It has been sent back enough. Tell the owner where it stands, or call stay_quiet.')
+      if (tools.some((tool) => !job.tools.includes(tool)) && job.connections.length)
+        throw new Refusal(`This Job reads ${job.connections.join(' and ')}, so only the owner can have it use the web as well. Leave tools out, or ask them.`)
       const all = JSON.stringify([...new Set([...job.tools, ...tools])])
       const asked = this.asked(turn)
       // The worker may not write it down, so Dashes does. A question from the owner says nothing about later runs.
@@ -648,10 +652,18 @@ export class Coordinator {
     return [...new Set(names)]
   }
 
+  /** With both, a worker that is fooled by what it reads could send it out, so the main agent has to mean it. */
+  private keepApart(tools: WorkerTool[], connections: string[], meant?: boolean) {
+    if (!meant && tools.includes('browser') && connections.length)
+      throw new Refusal(
+        `Nothing was done. A worker that reads ${connections.join(' and ')} and has the browser could send out what it reads. Call again without the browser. Only if the owner asked for something that is on the web and not in the account, set web_too.`,
+      )
+  }
+
   /** The connections a run gets. One the owner has removed is left out. */
-  private connectionsOf(job: Job): string[] {
+  private connectionsOf(job: Job): string[] | undefined {
     const all = Object.keys(this.connections?.list() ?? {})
-    return job.connections.filter((name) => all.includes(name))
+    return job.connections.length ? job.connections.filter((name) => all.includes(name)) : undefined
   }
 
   private async findConnection(words: string[]): Promise<string> {
@@ -770,7 +782,7 @@ export class Coordinator {
         return this.repeats(id)
       }
       case 'change_job': {
-        const { job: id, name, task, tools, connections, logins, at: local, urgent } = call.args
+        const { job: id, name, task, tools, connections, web_too, logins, at: local, urgent } = call.args
         const job = this.find(id)
         if (job.state === 'stopped') throw new Refusal(`Job ${id} is stopped. Set up a new one instead.`)
         if (job.reminder && (tools?.length || connections?.length || logins?.length)) throw new Refusal('A reminder is only a text, so it has no tools.')
@@ -786,6 +798,8 @@ export class Coordinator {
           ...(urgent !== undefined && { urgent }),
         }
         if (!Object.keys(change).length && at === undefined) throw new Refusal('Say what should change.')
+        if (tools || connections || logins)
+          this.keepApart(withBrowser(tools ?? job.tools, change.logins ?? job.logins), connections ?? job.connections, web_too)
         if (schedule || job.schedule) {
           if (at !== undefined) throw new Refusal('at is only for one-time work. Use start_task for that.')
           this.apply(job, change)
@@ -804,7 +818,7 @@ export class Coordinator {
         return { receipt: note, note, job: id }
       }
       case 'follow_up': {
-        const { job: id, request, tools, connections = [], logins = [], at: local } = call.args
+        const { job: id, request, tools, connections = [], web_too, logins = [], at: local } = call.args
         const job = this.find(id)
         if (job.reminder) throw new Refusal(`Job ${id} is a reminder. Use start_task for work.`)
         const over = job.state === 'finished' || job.state === 'failed'
@@ -816,12 +830,14 @@ export class Coordinator {
         const asked = job.asked ? `${job.asked}\n\n${request}` : request
         if (asked.length > 6000) throw new Refusal(`Job ${id} already has enough to answer. Wait for its report.`)
         const sites = [...new Set([...job.logins, ...this.sites(logins)])]
-        const all = JSON.stringify(withBrowser([...new Set([...job.tools, ...(tools ?? [])])], sites))
+        const all = withBrowser([...new Set([...job.tools, ...(tools ?? [])])], sites)
+        const accounts = [...new Set([...job.connections, ...this.connected(connections)])]
+        if (tools?.length || connections.length || logins.length) this.keepApart(all, accounts, web_too)
         // If it is busy, this waits until that run is done.
         db.exec(
           "UPDATE jobs SET state='active',tools=?,connections=?,logins=?,asked=?,retry_at=?,failures=0,wanted=? WHERE id=?",
-          all,
-          JSON.stringify([...new Set([...job.connections, ...this.connected(connections)])]),
+          JSON.stringify(all),
+          JSON.stringify(accounts),
           JSON.stringify(sites),
           asked,
           at ?? this.now(),
@@ -848,7 +864,7 @@ export class Coordinator {
     }
   }
 
-  private create({ name, task, tools = [], connections = [], logins = [], schedule, checkEvery, urgent, reminder, again }: Work, due: number) {
+  private create({ name, task, tools = [], connections = [], logins = [], schedule, checkEvery, urgent, reminder, again, web_too }: Work, due: number) {
     const db = this.store
     const { n } = db.one<{ n: number }>(
       "SELECT count(*) AS n FROM jobs WHERE state IN ('active','paused')",
@@ -856,6 +872,7 @@ export class Coordinator {
     if (n >= this.maxJobs)
       throw new Refusal(`There are already ${n} open Jobs, which is the limit. One has to be stopped first.`)
     const sites = this.sites(logins)
+    this.keepApart(withBrowser(tools, sites), connections, web_too)
     const { lastInsertRowid } = db.exec(
       "INSERT INTO jobs(name,objective,tools,connections,logins,state,schedule,check_every,urgent,reminder,again,due,wanted) VALUES (?,?,?,?,?,'active',?,?,?,?,?,?,?)",
       name,
@@ -1064,6 +1081,17 @@ export class Coordinator {
     return said
       .filter((_, i) => i === 0 || i >= said.length - 7)
       .map(({ body, started }) => ({ at: localTime(started, this.timezone), text: clip(body, 1500) }))
+  }
+
+  /** Agents like to send their notes along, so a file needs the words of the owner that asked for it. */
+  private checkFiles(turn: Turn, { files = [] }: Report) {
+    const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+    const said = this.ownerSaid(turn.job!).map(({ text }) => ` ${plain(text)} `)
+    const uncalled = files.find(({ asked }) => !plain(asked) || !said.some((text) => text.includes(` ${plain(asked)} `)))
+    if (uncalled)
+      throw new Refusal(
+        `The owner did not write "${uncalled.asked}". Call finish again without ${uncalled.path}, unless ownerSaid has words that ask for such a file.`,
+      )
   }
 
   /** What reviews said to fix, apart from the one that is being fixed now. */
@@ -1356,7 +1384,7 @@ export class Coordinator {
       const logins = this.grant(job)
       if (logins) input.logins = logins
       const connections = this.connectionsOf(job)
-      if (connections.length) input.connections = connections
+      if (connections) input.connections = connections
       input.lead = this.leads(job)
       input.title = `${nameOf(job)} #${job.id}`
       if (!turn.body) db.exec('UPDATE turns SET found=? WHERE id=?', job.found, turn.id)
@@ -1586,6 +1614,7 @@ export class Coordinator {
       if (!open || signal.aborted) throw new Refusal('This turn is over, so nothing was done.')
       if (worker) {
         const report = parseReport(name, args)
+        this.checkFiles(turn, report)
         const every = this.checkPace(turn, report)
         made.report = report
         return `Report saved. ${every ? `Your check runs ${every} from now on. ` : ''}You are done.`

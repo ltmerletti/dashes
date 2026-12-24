@@ -1876,7 +1876,11 @@ describe('connections', () => {
           if (message !== 'watch my mail') return 'ok'
           await call('start_task', { name: 'A', task: 'Read it', connections: ['work'] }).catch((error: Error) => refused.push(error.message))
           refused.push(String(await call('find_connection', { words: ['fastmail'] })))
+          const both = { name: 'B', task: 'Read it', connections: ['gmail'], tools: ['browser'] }
+          await call('start_task', both).catch((error: Error) => refused.push(error.message))
           await call('schedule_job', { name: 'Mail', task: 'Watch the mail', connections: ['gmail'], every: '1h' })
+          await call('follow_up', { job: 1, request: 'And the web', tools: ['browser'] }).catch((error: Error) => refused.push(error.message))
+          await call('start_task', { ...both, web_too: true, at: '2030-01-01T10:00' })
           return 'On it'
         },
       },
@@ -1885,6 +1889,8 @@ describe('connections', () => {
     await ask('watch my mail')
     expect(refused[0]).toMatch(/no connection called work. There are gmail, notion/)
     expect(refused[1]).toContain('dashes connections add fastmail')
+    expect(refused.slice(2)).toEqual([expect.stringMatching(/reads gmail and has the browser/), expect.stringMatching(/reads gmail and has the browser/)])
+    expect(db.job(2)!.tools).toEqual(['browser'])
     const worker = turns.find(({ kind }) => kind === 'worker')!
     expect(worker.input.connections).toEqual(['gmail'])
     expect(worker.input.prompt).toContain('`mcp gmail`')
@@ -1895,8 +1901,9 @@ describe('connections', () => {
     await advance(HOUR)
     const next = turns.filter(({ kind }) => kind === 'worker').at(-1)!
     expect(next).not.toBe(worker)
-    expect(next.input.connections).toBeUndefined()
-    expect(next.input.prompt).toContain('it reaches the public web')
+    expect(next.input.connections).toEqual([])
+    // Its files can still hold mail, so it stays away from the web.
+    expect(next.input.prompt).toContain('cannot reach the web')
   })
 })
 
@@ -1946,7 +1953,9 @@ describe('pictures', () => {
     const { ask, sent, channel } = setup({
       owner: start,
       worker: async ({ call }) => {
-        await finish(call, { ...report, files: [{ path: 'sheet.pdf', caption: 'The sheet' }] })
+        const send = (asked: string) => finish(call, { ...report, files: [{ path: 'sheet.pdf', caption: 'The sheet', asked }] })
+        await expect(send('and your notes')).rejects.toThrow(/did not write "and your notes".*without sheet.pdf/)
+        await send('Make a sheet!')
         return { text: '', pictures: [{ ...photo, caption: 'The front' }, { ...pdf, caption: 'The sheet' }] }
       },
       review: async ({ call, context }) => {
