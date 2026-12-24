@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AgentRuntime, CheckResult, ToolHandler, ToolSpec, TurnInput, TurnResult } from '../contracts.js'
+import type { Logins } from '../logins.js'
 import type { DockerWorkspace, WorkspaceRun } from '../workspace/docker-workspace.js'
 import { bindPiWorkspace } from '../workspace/pi-binding.js'
 import { seen } from '../workspace/pi-extension.js'
@@ -34,6 +35,7 @@ export interface SandboxOptions {
   workspace: Pick<DockerWorkspace, 'open'>
   /** For Jobs that have the browser tool. Shares its saved files with `workspace`. */
   browserWorkspace: Pick<DockerWorkspace, 'open'>
+  logins?: Pick<Logins, 'answer'>
 }
 
 /** A worker run that is certainly over, because its sandbox is gone. Retrying it is safe. */
@@ -190,6 +192,9 @@ export class SandboxRuntime implements AgentRuntime {
       cleanup.push(() => signal.removeEventListener('abort', over))
       const run = await workspace.open(`job-${jobId}`, life.signal)
       cleanup.push(() => run.cancel())
+      const { logins } = this.options
+      const { logins: grant } = input
+      if (logins && grant) run.serveLogins?.(async (line) => logins.answer(jobId, grant, line))
       const { watched, activity, keep } = observed(run)
       save = keep
       const pipe = await bindPiWorkspace(watched)
@@ -324,7 +329,7 @@ export class SandboxRuntime implements AgentRuntime {
       // Read now and not when the work was handed out, so it has what earlier helpers added.
       const file = await run.execute({ op: 'read', path: 'guide.md' })
       const guide = file.exitCode === 0 ? file.stdout.slice(0, 8000) : undefined
-      const prompt = helperPrompt({ part, guide, tools: lead.tools ?? [], now: new Date().toString() })
+      const prompt = helperPrompt({ part, guide, tools: lead.tools ?? [], logins: lead.logins?.sites, now: new Date().toString() })
       const title = lead.title && `${lead.title}, helper ${n}`
       const result = await this.inner.run(
         { role: 'worker', requestId: randomUUID(), jobId: id, prompt, title },

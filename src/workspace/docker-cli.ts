@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createReadStream } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
+import { createInterface } from 'node:readline'
 
 export interface DockerResult {
   code: number
@@ -17,6 +18,8 @@ export interface DockerLimits {
   inputFile?: string
   /** Takes the output instead of `stdout`, as it arrives. The caller closes it. */
   outputFile?: FileHandle
+  /** Keeps the input open, and writes the answer to each line of output there. */
+  answer?: (line: string) => Promise<string>
 }
 
 export type DockerRequest = (args: readonly string[], limits: DockerLimits) => Promise<DockerResult>
@@ -67,9 +70,16 @@ export function dockerCli(binary: string, socket: string, config: string): Docke
       const save = async (file: FileHandle) => {
         for await (const chunk of child.stdout) if (fits(chunk)) await file.writeFile(chunk)
       }
+      const { answer } = limits
+      const reply = (line: string) =>
+        answer!(line).then(
+          (text) => child.stdin.write(text + '\n'),
+          () => interrupt('Could not answer Docker output', 'error'),
+        )
       let saved: Promise<void> | undefined
       if (limits.outputFile)
         saved = save(limits.outputFile).catch(() => interrupt('Could not save Docker output', 'error'))
+      else if (answer) createInterface({ input: child.stdout }).on('line', reply)
       else child.stdout.on('data', collect(stdout))
       child.stderr.on('data', collect(stderr))
       child.stdin.on('error', (error: NodeJS.ErrnoException) => {
@@ -93,6 +103,6 @@ export function dockerCli(binary: string, socket: string, config: string): Docke
         source.on('error', () => interrupt('Could not read Docker input', 'error'))
         child.stdin.on('close', () => source.destroy())
         source.pipe(child.stdin)
-      } else child.stdin.end(limits.input)
+      } else if (!answer) child.stdin.end(limits.input)
     })
 }

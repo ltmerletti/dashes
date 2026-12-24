@@ -392,3 +392,33 @@ describe('files too big for memory', () => {
     ).rejects.toThrow('Could not read Docker input')
   })
 })
+
+test('the browser that signs in is another user with a folder of its own, and starts without secrets', async () => {
+  const { workspace, docker } = await harness(undefined, { loginSizeMb: 64 })
+  const run = await workspace.open('job')
+  const create = docker.mock.calls.find(([args]) => args[0] === 'create')![0]
+  expect(create.find((flag) => flag.startsWith('--tmpfs=/login:'))).toMatch(/size=64m,uid=1001,gid=1001,mode=0711$/)
+  expect(create.find((flag) => flag.startsWith('--tmpfs=/tmp:'))).toMatch(/uid=0,gid=0,mode=1777$/)
+  const answer = async () => 'x'
+  run.serveLogins!(answer)
+  const [args, limits] = docker.mock.calls.at(-1)!
+  expect(args).toEqual(expect.arrayContaining(['--user', '1001:1001', 'HOME=/login', '/opt/browser/login-server.js']))
+  expect(limits.answer).toBe(answer)
+  // It runs beside the worker's commands and does not count as one.
+  expect((await run.execute({ op: 'shell', command: 'true' })).exitCode).toBe(0)
+  await run.cancel()
+})
+
+test('answers a program line by line', async () => {
+  const asked: string[] = []
+  const script = join(await mkdtemp(join(tmpdir(), 'dashes-answer-')), 'docker')
+  dirs.push(join(script, '..'))
+  await writeFile(script, '#!/bin/sh\necho one; read a; echo "$a two"; read b; test "$b" = 2\n', { mode: 0o755 })
+  const result = await dockerCli(script, '/unused', '/unused')([], {
+    timeoutMs: 5000,
+    outputBytes: 1000,
+    answer: async (line) => String(asked.push(line)),
+  })
+  expect(asked).toEqual(['one', '1 two'])
+  expect(result.code).toBe(0)
+})

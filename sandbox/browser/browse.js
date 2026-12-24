@@ -3,6 +3,7 @@
 const { mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { open, FOLDER } = require('./open.js')
+const { within } = require('./login-form.js')
 
 const MAX_TEXT = 24_000
 const MAX_LINKS = 150
@@ -161,7 +162,7 @@ async function savePictures(page, seen, folder, name) {
   return convert(page.context(), images, folder)
 }
 
-module.exports = { open, visit, read, verdict }
+module.exports = { open, visit, settle, read, verdict }
 
 const host = (url) => new URL(url).hostname.replace(/^www\./, '')
 /** Sites are often strict about one kind of page, such as search, and not about others. */
@@ -232,21 +233,30 @@ async function show(page, url, { scrolls, pictures, name }) {
   return { text: lines.join('\n'), ok: !response || status < 400 }
 }
 
-const usage = `Usage: browse [--scroll TIMES] [--pictures FOLDER] [--anyway] URL...   (up to 8 pages)
+const usage = `Usage: browse [--scroll TIMES] [--pictures FOLDER] [--anyway] [--as SITE] URL...   (up to 8 pages)
+       browse --login SITE [URL]
   --pictures FOLDER   also save what each page looks like and its largest pictures, as JPEG files
-  --anyway            open a page even if that part of the site turned the browser away in the last half hour`
+  --anyway            open a page even if that part of the site turned the browser away in the last half hour
+  --login SITE        sign in to a site with the owner's account, if this Job was given it. URL is the sign-in page
+  --as SITE           open pages of that site signed in`
+
+/** Takes a site as a name or an address. */
+const siteOf = (text = '') => (URL.canParse(`https://${text.replace(/^https?:\/\//, '')}`) ? host(`https://${text.replace(/^https?:\/\//, '')}`) : '')
 
 function options(args) {
-  const found = { scrolls: 0, pictures: undefined, anyway: false, urls: [] }
+  const found = { scrolls: 0, pictures: undefined, anyway: false, as: undefined, login: undefined, urls: [] }
   while (args.length) {
     const arg = args.shift()
     if (arg === '--scroll') found.scrolls = Number(args.shift())
     else if (arg === '--pictures') found.pictures = args.shift() ?? '-'
     else if (arg === '--anyway') found.anyway = true
+    else if (arg === '--as') found.as = siteOf(args.shift())
+    else if (arg === '--login') found.login = siteOf(args.shift())
     else found.urls.push(arg)
   }
-  const { scrolls, pictures, urls } = found
-  const pages = urls.length > 0 && urls.length <= 8 && urls.every((url) => /^https?:\/\//.test(url) && URL.canParse(url))
+  const { scrolls, pictures, as, login, urls } = found
+  if (as === '' || login === '' || (login && (as || urls.length > 1))) return undefined
+  const pages = (login || urls.length > 0) && urls.length <= 8 && urls.every((url) => /^https?:\/\//.test(url) && URL.canParse(url))
   return pages && scrolls >= 0 && scrolls <= 50 && !pictures?.startsWith('-') ? found : undefined
 }
 
@@ -256,20 +266,28 @@ async function main() {
     console.error(usage)
     process.exit(2)
   }
-  const { scrolls, pictures, anyway, urls } = wanted
+  const { scrolls, pictures, anyway, as, login, urls } = wanted
   const { avoid } = sites()
+  if (login) {
+    const { signIn } = require('./login.js')
+    const result = avoid[login] > Date.now() ? { ok: false, text: WHY.forbidden } : await signIn(login, urls[0])
+    if (result.state) result.text += `\n${blocked(result.url, result.state).text}`
+    console.log(result.text)
+    return process.stdout.write('', () => process.exit(result.ok ? 0 : 1))
+  }
   const failed = (i, why) => (results[i] = { ok: false, text: `${urls[i]}\n${why}` })
   const results = []
   // Several sites are opened together, but the pages of one site come one after another, as with a person.
   const groups = new Map()
   for (const [i, url] of urls.entries()) {
-    if (avoid[host(url)] > Date.now()) failed(i, `Not opened. ${WHY.forbidden}`)
+    if (as && !within(url, as)) failed(i, `Not opened. --as ${as} is only for pages of ${as}. Open this one without it.`)
+    else if (avoid[host(url)] > Date.now()) failed(i, `Not opened. ${WHY.forbidden}`)
     else if (avoid[area(url)] > Date.now() && !anyway)
       failed(i, `Not opened, because ${area(url)} turned the browser away in the last half hour. ${INSTEAD}`)
     else groups.set(host(url), [...(groups.get(host(url)) ?? []), i])
   }
   if (groups.size) {
-    const { browser, page } = await open()
+    const { browser, page } = await open({ as })
     const end = Date.now() + TIME_MS
     const visitSite = async (tab, group) => {
       for (const [turn, i] of group.entries()) {

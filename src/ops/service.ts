@@ -124,7 +124,7 @@ function xml(value: string) {
 
 export function launchdPlist(home: string, options: ServiceOptions = {}) {
   const ctx = context(home, options)
-  const args = [ctx.nodePath, ctx.supervisorPath, ctx.nodePath, ctx.cliPath, 'run', logPath(home)]
+  const args = [ctx.nodePath, ctx.supervisorPath, ctx.nodePath, ctx.cliPath, logPath(home)]
   const environment = [`    <key>PATH</key>\n    <string>${xml(ctx.path)}</string>`]
   if (ctx.env.DASHES_HOME)
     environment.push(`    <key>DASHES_HOME</key>\n    <string>${xml(ctx.env.DASHES_HOME)}</string>`)
