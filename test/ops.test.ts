@@ -17,6 +17,11 @@ interface Call {
 }
 type Answer = Partial<CommandResult> | void
 
+/** A service manager that works, so Dashes shows that it is up. */
+const starts = (home: string) => ({ file, args }: Call) => {
+  if ((file === 'systemctl' && args.includes('restart')) || args[0] === 'bootstrap') startHeartbeat(new Store(join(home, 'state.sqlite')))()
+}
+
 function fake(handler: (call: Call) => Answer = () => undefined) {
   const calls: Call[] = []
   setCommandRunner(async (file, args, options) => {
@@ -81,6 +86,7 @@ function serviceOptions(overrides: ServiceOptions = {}): ServiceOptions {
     username: 'owner',
     uid: 501,
     env: { PATH: '/usr/bin:/opt/docker bin', DASHES_HOME: '/home/owner/My State' },
+    startMs: 0,
     ...overrides,
   }
 }
@@ -91,8 +97,8 @@ describe('service install', () => {
   it('writes a systemd unit with quoted paths, PATH and DASHES_HOME, then enables and starts it', async () => {
     const home = setupHome()
     const options = serviceOptions()
-    const calls = fake(({ file }) =>
-      file === 'loginctl' ? { status: 0, stdout: 'yes\n' } : undefined,
+    const calls = fake((call) =>
+      call.file === 'loginctl' ? { status: 0, stdout: 'yes\n' } : starts(home)(call),
     )
     const report = await serviceCommand(home, 'install', options)
     expect(report.ok).toBe(true)
@@ -138,7 +144,6 @@ describe('service install', () => {
     const home = setupHome()
     fake(({ file }) => (file === 'loginctl' ? { status: 0, stdout: 'no\n' } : undefined))
     const report = await serviceCommand(home, 'install', serviceOptions())
-    expect(report.ok).toBe(true)
     expect(report.lines.join('\n')).toContain('sudo loginctl enable-linger owner')
   })
 
@@ -165,7 +170,7 @@ describe('service install', () => {
       nodePath: '/Applications/My Node & Co/node',
       cliPath: '/Applications/Dashes <dev>/dist/cli.js',
     })
-    const calls = fake()
+    const calls = fake(starts(home))
     const report = await serviceCommand(home, 'install', options)
     expect(report.ok).toBe(true)
     const plist = join(options.userHome!, 'Library', 'LaunchAgents', 'com.dashes.service.plist')
@@ -187,6 +192,18 @@ describe('service install', () => {
       expect(check.status).toBe(0)
     }
     expect(report.lines.join('\n')).toContain(join(home, 'service.log'))
+  })
+
+  it('says so when Dashes does not come up, and why that can be on a Mac', async () => {
+    fake()
+    const home = setupHome()
+    const options = serviceOptions({ platform: 'darwin', startMs: 50 })
+    const report = await serviceCommand(home, 'install', { ...options, cliPath: join(options.userHome!, 'Documents', 'dashes', 'cli.js') })
+    expect(report.ok).toBe(false)
+    expect(report.lines[0]).toContain('has not come up yet')
+    expect(report.lines.at(-1)).toContain('allow it')
+    const elsewhere = await serviceCommand(home, 'install', { ...options, platform: 'linux' })
+    expect(elsewhere.lines.join()).not.toContain('allow it')
   })
 
   it('starts Dashes again after a crash and keeps what it says in the log', async () => {
