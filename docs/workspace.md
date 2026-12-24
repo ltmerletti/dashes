@@ -95,7 +95,8 @@ What is still possible:
 
 - **The model sees it.** What a Job reads goes to the model provider, and into T3's history.
 - **The report.** A fooled worker could still write something wrong in its report. The main agent reads that before the owner does.
-- **Both at once.** A Job with a connection and the browser can send out what it read. The main agent is told to do this only when the owner asked for something from the web too.
+- **Both at once.** A Job with a connection and the browser can send out what it read. Dashes refuses the first time and says why, and the main agent can insist if the owner asked for something that has to come from the web too.
+- **Files that stay.** What a Job saved from an account stays in its files. A Job whose connection was removed still gets no web, but one that is changed to do without the connection does.
 - **`readOnlyHint` is the company's word.** For a server that is not on the list, check its tools before relying on it.
 
 ## Run tests

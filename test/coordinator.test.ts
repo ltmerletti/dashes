@@ -1879,8 +1879,7 @@ describe('connections', () => {
           const both = { name: 'B', task: 'Read it', connections: ['gmail'], tools: ['browser'] }
           await call('start_task', both).catch((error: Error) => refused.push(error.message))
           await call('schedule_job', { name: 'Mail', task: 'Watch the mail', connections: ['gmail'], every: '1h' })
-          await call('follow_up', { job: 1, request: 'And the web', tools: ['browser'] }).catch((error: Error) => refused.push(error.message))
-          await call('start_task', { ...both, web_too: true, at: '2030-01-01T10:00' })
+          await call('start_task', both)
           return 'On it'
         },
       },
@@ -1889,7 +1888,7 @@ describe('connections', () => {
     await ask('watch my mail')
     expect(refused[0]).toMatch(/no connection called work. There are gmail, notion/)
     expect(refused[1]).toContain('dashes connections add fastmail')
-    expect(refused.slice(2)).toEqual([expect.stringMatching(/reads gmail and has the browser/), expect.stringMatching(/reads gmail and has the browser/)])
+    expect(refused.slice(2)).toEqual([expect.stringMatching(/reads gmail and has the browser/)])
     expect(db.job(2)!.tools).toEqual(['browser'])
     const worker = turns.find(({ kind }) => kind === 'worker')!
     expect(worker.input.connections).toEqual(['gmail'])

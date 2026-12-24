@@ -60,7 +60,8 @@ async function records(folder: string, since: number, read: (lines: Line[]) => U
   const found: Usage[] = []
   for (const name of await readdir(folder).catch(() => [])) {
     const file = join(folder, name)
-    if (!name.endsWith('.jsonl') || (await stat(file)).mtimeMs < since) continue
+    // On Linux the time of a file can be a few milliseconds behind the clock.
+    if (!name.endsWith('.jsonl') || (await stat(file)).mtimeMs < since - 1000) continue
     const lines: Line[] = []
     for (const line of (await readFile(file, 'utf8')).split('\n')) {
       try {
