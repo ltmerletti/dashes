@@ -327,7 +327,7 @@ export function provesQuiet(activity: Activity | undefined): boolean {
 }
 
 const voice =
-  'Write like a competent friend texting: short, plain words, no Markdown, no jargon, no dashes as punctuation. To them you do all the work yourself, so say I and never mention a worker. Say what a Job is about instead of its number. Give a number like #3 only when that would be unclear.'
+  'Write like a competent friend texting: short, plain words, no Markdown, no jargon, no dashes as punctuation. Say I for everything Dashes does, and leave out who did it. If they ask how it works or who did something, tell them the truth: you talk to them, and separate worker agents do the Jobs and report to you. Say what a Job is about instead of its number. Give a number like #3 only when that would be unclear.'
 
 export function ownerPrompt(context: Record<string, unknown> & { ownerMessage: string }) {
   return [
@@ -388,7 +388,7 @@ export function reviewPrompt(
     context.check !== undefined &&
       'check is a command that Dashes runs by itself between agent runs, and only what it prints is looked at. Whatever its rule leaves out is never seen by anyone. Hold the rule against ownerSaid, word for word. If it is stricter than their words, leaves out something they asked for, or runs faster than their words call for, call send_back and say what the check should do. If it decides by itself what is good or relevant, such as by keywords or a score, although that takes reading, call send_back and say that it has to print every new item and leave the judging to the worker, or be dropped.',
     context.found !== undefined &&
-      'found is what the check printed, which started this run. The report has to account for all of it.',
+      'found is what the check printed, which started this run. The report has to account for all of it. The owner has not seen it, so if it turned out to be a false alarm, call stay_quiet.',
     context.corrections &&
       'corrections is what you sent earlier runs of this Job back for. If this run fell back into one of those mistakes, call send_back.',
     'Your text is all they see. If they would want to open something you tell them about, such as a listing, a booking page or an article, put its link from the report in the text.',
