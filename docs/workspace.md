@@ -88,6 +88,9 @@ How it works:
 2. Only tools that the server marks with `readOnlyHint` are allowed, unless the owner picks others with `--tools`.
 3. When a run with connections starts, Dashes starts `mcp --serve` in its container with `docker exec` and keeps its input and output. `mcp gmail TOOL JSON` in the container asks it through `/tmp/dashes-mcp.sock`.
 4. Dashes checks that the Job has that connection and that the tool is allowed, calls the server itself and sends back the answer. The container never holds the token. Quick checks work the same way.
+5. The first time a connection is used, the main agent is told that it has no commands yet and starts a task to write some. These are scripts that answer a common question in one call, where an agent would otherwise need a dozen. A worker saves one with `mcp gmail --save NAME FILE ABOUT`, and every later Job with that connection sees it and runs it with `mcp gmail NAME WORDS`. Dashes itself knows nothing about any one service.
+
+Saved commands are kept in `connections.json` and listed by `dashes connections`. The agent that wrote one had read text from strangers, so Jobs that can reach the web neither get nor save them.
 
 A run with a connection gets a container without any way to the web, unless the Job also has the browser. An email can hold text written to steer an agent. The worker is told to treat it as information, and if it is fooled anyway it has nowhere to send anything.
 

@@ -32,7 +32,7 @@ test.runIf(enabled)('a run reads a connected account through Dashes, from a mach
     return { exitCode, said: (stdout + stderr).trim() }
   }
   try {
-    run.serveConnections!((line) => connections.answer(['mail'], line))
+    run.serveConnections!((line) => connections.answer(['mail'], line, true))
     expect(await shell('mcp mail')).toEqual({ exitCode: 0, said: 'search: Does search\nlong: Does long' })
     expect(await shell(`mcp mail search '{"query":"the \\"rent\\" is due\\nnow"}'`)).toEqual({ exitCode: 0, said: 'found the "rent" is due\nnow' })
     // A script gets all of it.
@@ -43,6 +43,19 @@ test.runIf(enabled)('a run reads a connected account through Dashes, from a mach
     expect(await shell("mcp mail send '{}'")).toMatchObject({ exitCode: 1, said: expect.stringContaining('You may use search, long') })
     expect(await shell('mcp other')).toMatchObject({ exitCode: 1, said: expect.stringContaining('no connection called other') })
     expect(server.seen.calls).not.toContain('send')
+    // A command that one run saved, with words that a shell would trip over.
+    expect((await shell('mcp mail --save')).said).toContain('--save NAME FILE ABOUT')
+    const script = `import json, subprocess, sys
+for word in sys.argv[1:]:
+    print(subprocess.run(["mcp", "mail", "search", json.dumps({"query": word})], capture_output=True, text=True).stdout.strip())
+sys.exit(3)`
+    await run.execute({ op: 'write', path: 'find.py', content: script })
+    expect((await shell('mcp mail --save find find.py searches for each word')).said).toContain('Saved')
+    expect((await shell('mcp mail')).said).toContain('find: searches for each word')
+    expect(await shell(`rm find.py; mcp mail find "it's" '{"b"} $HOME'`)).toEqual({ exitCode: 3, said: `found it's\nfound {"b"} $HOME` })
+    expect((await shell('mcp mail --drop find; mcp mail')).said).not.toContain('find: ')
+    expect((await shell('ls /tmp')).said).not.toContain('command-')
+    expect(await shell('mcp mail search words')).toMatchObject({ exitCode: 1, said: expect.stringContaining('give it JSON') })
     expect((await shell('curl -sS --max-time 5 https://example.com')).exitCode).not.toBe(0)
     expect((await shell("grep -rs top-secret-toke[n] /workspace /tmp /proc/*/environ /proc/*/cmdline; true")).said).toBe('')
   } finally {

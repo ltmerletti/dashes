@@ -37,8 +37,8 @@ async function connect(options: Parameters<typeof fakeMcp>[1] = {}, more: { scop
   const tools = await new McpClient(server.url, async () => token, 'mail').listTools({ timeoutMs: 5000 })
   const connections = new Connections(home)
   connections.save('mail', { url: server.url, about: 'Email', tools: tools.filter(reads).map(({ name }) => name), access: access ?? null })
-  const ask = async (question: object, names = ['mail']) =>
-    JSON.parse(await connections.answer(names, JSON.stringify({ id: 1, server: 'mail', ...question })))
+  const ask = async (question: object, names = ['mail'], closed = true) =>
+    JSON.parse(await connections.answer(names, JSON.stringify({ id: 1, server: 'mail', ...question }), closed))
   return { connections, ask, access }
 }
 
@@ -55,6 +55,33 @@ describe('connections', () => {
     // The token is in a file that only Dashes can read, and in no answer.
     expect(statSync(join(home, 'connections.json')).mode & 0o777).toBe(0o600)
     expect(JSON.stringify([await ask({}), await ask({ tool: 'nope', args: {} })])).not.toContain(access!.token)
+  })
+
+  it('keep commands that a Job wrote, for every Job that cannot reach the web', async () => {
+    const { ask, connections } = await connect()
+    const save = { about: 'finds things', language: 'sh', script: 'echo hi' }
+    expect(await ask({ tool: 'search', save })).toMatchObject({ failed: true })
+    expect(await ask({ tool: 'find', save }, ['mail'], false)).toMatchObject({ failed: true, text: expect.stringContaining('browser') })
+    expect(connections.commands('mail')).toEqual({})
+    expect((await ask({ tool: 'find', save })).text).toContain('mcp mail find')
+    expect((await ask({})).text).toContain('find: finds things')
+    expect(await ask({ tool: 'find' })).toMatchObject({ command: save })
+    // A script could have been written by an agent that was fooled, so it never runs where it could send something out.
+    expect((await ask({}, ['mail'], false)).text).not.toContain('find: ')
+    expect(await ask({ tool: 'find' }, ['mail'], false)).toMatchObject({ failed: true })
+    // Signing in again keeps them. Another server under the same name does not get them.
+    const again = { url: server.url, about: 'Email', tools: ['search'], access: null }
+    connections.save('mail', again)
+    expect(connections.commands('mail')).toEqual({ find: 'finds things' })
+    for (let n = 1; n < 8; n++) await ask({ tool: `c${n}`, save })
+    expect(await ask({ tool: 'c8', save })).toMatchObject({ failed: true, text: expect.stringContaining('already 8') })
+    expect((await ask({ tool: 'find', save })).text).toContain('Saved')
+    expect(await ask({ tool: 'c1', drop: true }, ['mail'], false)).toMatchObject({ failed: true })
+    expect((await ask({ tool: 'c1', drop: true })).text).toBe('Removed c1.')
+    expect(Object.keys(connections.commands('mail'))).not.toContain('c1')
+    expect(await ask({ tool: 'c1', save: { ...save, script: 'x'.repeat(9000) } })).toMatchObject({ id: 1, failed: true, text: expect.stringContaining('Make it do less') })
+    connections.save('mail', { ...again, url: 'https://elsewhere.test/mcp' })
+    expect(connections.commands('mail')).toEqual({})
   })
 
   it('ask for an ID when the server gives out none, and only for reading when the list says so', async () => {

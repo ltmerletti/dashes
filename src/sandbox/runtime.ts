@@ -137,9 +137,10 @@ export class SandboxRuntime implements AgentRuntime {
     { jobId, tools, connections, command }: Parameters<AgentRuntime['check']>[0],
     signal: AbortSignal,
   ): Promise<CheckResult> {
-    const run = await this.workspaceFor(tools, connections).open(`job-${jobId}`, signal)
+    const workspace = this.workspaceFor(tools, connections)
+    const run = await workspace.open(`job-${jobId}`, signal)
     try {
-      this.connect(run, connections)
+      this.connect(run, connections, workspace === this.options.closedWorkspace)
       const result = await run.execute({ op: 'shell', command }, signal)
       return { ...result, settle: (accepted) => (accepted ? run.checkpoint() : run.cancel()) }
     } catch (error) {
@@ -155,9 +156,9 @@ export class SandboxRuntime implements AgentRuntime {
     return connections && closedWorkspace ? closedWorkspace : workspace
   }
 
-  private connect(run: WorkspaceRun, names?: string[]) {
+  private connect(run: WorkspaceRun, names: string[] | undefined, closed: boolean) {
     const { connections } = this.options
-    if (connections && names?.length) run.serveConnections?.((line) => connections.answer(names, line))
+    if (connections && names?.length) run.serveConnections?.((line) => connections.answer(names, line, closed))
   }
 
   private async runWorker(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult> {
@@ -205,7 +206,7 @@ export class SandboxRuntime implements AgentRuntime {
       cleanup.push(() => signal.removeEventListener('abort', over))
       const run = await workspace.open(`job-${jobId}`, life.signal)
       cleanup.push(() => run.cancel())
-      this.connect(run, input.connections)
+      this.connect(run, input.connections, workspace === this.options.closedWorkspace)
       const { logins } = this.options
       const { logins: grant } = input
       if (logins && grant) run.serveLogins?.(async (line) => logins.answer(jobId, grant, line))

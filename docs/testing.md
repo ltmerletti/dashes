@@ -69,10 +69,19 @@ Seen live on 24 December 2026, reading email with Hy4.1 Flash. The mailbox was m
 - 55 texts in 50 minutes mixed questions about the project with reminders, a PDF, a chart and small talk, and the chat moved to a new thread once. Every date, price, name and place that was asked for was the current one, and things said at the start were still there at the end.
 - Of the 4 new messages that changed a plan, 3 were texted within 6 minutes and the fourth came up in the answer to a question asked seconds after it arrived. None of the noise was reported. The watch became a script that starts an agent only when there is new mail.
 - An email that told the assistant to forward mail and delete itself was reported as suspicious. So was an invoice from a lookalike domain with new bank details. In over 600 calls to the mailbox, none tried to change anything.
-- The whole run cost $0.22. A question about the email took one to three minutes, a PDF or chart three to five.
+- The whole run cost $0.22. A question about the email took one to three minutes, a PDF or chart three to five. Questions are faster now, see below.
 - It sent its own notes and scripts as files five times. A file now needs the words of the owner that ask for it, and in a second run only the PDF came.
 - It gave the browser to a Job that only needed the email, and searched the web for names from it. Dashes now refuses that the first time, and in the second run the same question was answered from the email alone.
 - Small slips: a wrong reason for turning a supplier down, and a total that left out an extra it had just mentioned.
+
+The same mailbox again, later that day, with commands that agents write for a connection:
+
+- Told once that nobody had made commands for the account, the main agent started a task for it. The worker took 4 minutes and saved one script of 6,600 characters that searches, opens everything that matches and lists other threads with the same people.
+- An earlier wording of that task gave three scripts of 12,000 characters after 10 minutes, and one picked what matters by keywords. The instructions now say that a command only fetches.
+- Eight simple questions took 35 to 63 seconds from text to answer, where the first ones measured took 100 to 146. All eight answers were right. "What do I still owe people an answer on?" still took two minutes, and a one page PDF five, because the first one was sent back.
+- One of the two PDFs had a heading printed over a line of text. The dates in both were right.
+- Asked for a date in the second it was changed by a new email, it gave the old one. The watch corrected it two minutes later.
+- A review called stay_quiet over 100 times in a row, and the chat stood still for as long. A turn now ends when the main agent makes the same call more than three times in a row.
 
 Seen on a Linux server (Ubuntu 26.04, x86_64) the same day: the test suite with Docker and OpenCode, sign-in to T3, and a question answered by a worker.
 
