@@ -138,6 +138,40 @@ const ended = { code: 'run_failed', submission: 'submitted' }
 const lost = { code: 'timeout', submission: 'submitted' }
 
 describe('conversation', () => {
+  it('ends a turn that keeps making the same call, so that the chat goes on', async () => {
+    let calls = 0
+    // Like a real run, it only ends once it is aborted.
+    const stuck = async ({ call, signal }: Parameters<Turn>[0], name: string, args: unknown) => {
+      while (!signal.aborted && calls < 50) await call(name, args).then(() => calls++, () => undefined)
+      throw Object.assign(new Error('Aborted'), { code: 'aborted', submission: 'submitted', threadId: 't', runId: 'r', cost: 0.01 })
+    }
+    const { ask, advance, sent, turns, db } = setup({
+      owner: async (message, turn) => {
+        if (message === 'watch') return every('1h')!(message, turn)
+        if (message !== 'loop') return 'Still here'
+        return calls < 50 ? stuck(turn, 'read_report', { job: 1 }) : 'Made it'
+      },
+      worker: ({ call }) => finish(call, result),
+      review: (turn) => stuck(turn, 'stay_quiet', {}),
+    })
+    await ask('watch')
+    await advance(HOUR)
+    // It had decided, so that counts, and nobody hears about the rest.
+    expect(calls).toBe(6)
+    expect(db.rows<{ status: string }>("SELECT status FROM turns WHERE kind='review'").map(({ status }) => status)).toEqual(['done', 'done'])
+    const before = sent.length
+    await ask('hello')
+    expect(sent.slice(before)).toEqual(['Still here'])
+    expect(turns.at(-1)!.input.threadId).toBeUndefined()
+    // A message of the owner is tried again.
+    calls = 0
+    await ask('loop')
+    expect(calls).toBe(3)
+    calls = 50
+    await advance(MINUTE)
+    expect(sent.at(-1)).toBe('Made it')
+  })
+
   it('answers chat while a worker runs, then sends the reviewed result', async () => {
     const worker = gate()
     const { app, say, turns, sent, ask } = setup({
