@@ -13,6 +13,7 @@ import {
   type WorkerTool,
 } from './contracts.js'
 import { siteName, type Logins } from './logins.js'
+import type { Picture } from './picture.js'
 import {
   ownerPrompt,
   parseMainCall,
@@ -122,6 +123,7 @@ interface Work {
   checkEvery?: number | null
   urgent?: boolean
   reminder?: boolean
+  again?: Job['again']
 }
 /** What a yes or no from the owner would settle: texts that may be lost, a stuck chat turn, or a Job. */
 type Question = 'texts' | 'chat' | `${number}`
@@ -302,6 +304,8 @@ export class Coordinator {
       const db = this.store
       if (event.updateId < this.offset()) return
       db.setOffset(this.offsetKey, event.updateId + 1, this.now())
+      // They are there, so a reminder that is sent until they react has done its work.
+      db.exec('UPDATE jobs SET again_at=NULL WHERE again_at IS NOT NULL')
       if (event.unread === 'photo') this.tell("I couldn't open a photo you sent. Try sending it again, or a smaller one.")
       else if (event.unread) this.tell(`I can only read text and photos, so I couldn't open the ${event.unread}.`)
       if (event.pictures?.length) {
@@ -707,12 +711,13 @@ export class Coordinator {
       }
       case 'remind': {
         const { name, text, urgent } = call.args
+        const again = call.args.again && { ...call.args.again, every: parseEvery(call.args.again.every) }
         const schedule = this.cadence(call.args, this.minIntervalSeconds)
         const at = this.when(call.args.at)
         if (!schedule === (at === undefined))
           throw new Refusal('Give at for a single reminder, or every or times for one that repeats.')
         const due = at ?? this.firstRun(schedule!, 1)
-        const id = this.create({ name, task: text, schedule, urgent, reminder: true }, due)
+        const id = this.create({ name, task: text, schedule, urgent, reminder: true, again }, due)
         return schedule ? this.repeats(id) : this.started(id, at)
       }
       case 'schedule_job': {
@@ -802,7 +807,7 @@ export class Coordinator {
     }
   }
 
-  private create({ name, task, tools = [], logins = [], schedule, checkEvery, urgent, reminder }: Work, due: number) {
+  private create({ name, task, tools = [], logins = [], schedule, checkEvery, urgent, reminder, again }: Work, due: number) {
     const db = this.store
     const { n } = db.one<{ n: number }>(
       "SELECT count(*) AS n FROM jobs WHERE state IN ('active','paused')",
@@ -811,7 +816,7 @@ export class Coordinator {
       throw new Refusal(`There are already ${n} open Jobs, which is the limit. One has to be stopped first.`)
     const sites = this.sites(logins)
     const { lastInsertRowid } = db.exec(
-      "INSERT INTO jobs(name,objective,tools,logins,state,schedule,check_every,urgent,reminder,due,wanted) VALUES (?,?,?,?,'active',?,?,?,?,?,?)",
+      "INSERT INTO jobs(name,objective,tools,logins,state,schedule,check_every,urgent,reminder,again,due,wanted) VALUES (?,?,?,?,'active',?,?,?,?,?,?,?)",
       name,
       task,
       JSON.stringify(withBrowser(tools, sites)),
@@ -820,6 +825,7 @@ export class Coordinator {
       checkEvery ?? null,
       Number(!!urgent),
       Number(!!reminder),
+      again ? JSON.stringify(again) : null,
       due,
       Number(due <= this.now()),
     )
@@ -993,10 +999,18 @@ export class Coordinator {
   /** A report as the main agent sees it, with numbers it can look pictures up by. */
   private report(turn: number, output: string) {
     const pictures = this.store.rows<{ picture: number; caption: string }>(
-      'SELECT id AS picture,caption FROM pictures WHERE turn=? ORDER BY id',
+      'SELECT id AS picture,caption FROM pictures WHERE turn=? AND name IS NULL ORDER BY id',
       turn,
     )
-    return { ...(JSON.parse(output) as Report), pictures: pictures.length ? pictures : undefined }
+    const files = this.store.rows<{ name: string; caption: string }>(
+      'SELECT name,caption FROM pictures WHERE turn=? AND name IS NOT NULL ORDER BY id',
+      turn,
+    )
+    return {
+      ...(JSON.parse(output) as Report),
+      pictures: pictures.length ? pictures : undefined,
+      files: files.length ? files : undefined,
+    }
   }
 
   /** What the owner wrote each time they set a Job up or changed it. The first message always stays. */
@@ -1075,6 +1089,16 @@ export class Coordinator {
       db.queue('worker', begun && job.asked ? job.asked : '', { job })
     }
     this.tellWaiting(waits)
+    for (const job of db.jobs('again_at<=?', now)) {
+      // One that is held back until quiet hours are over does not use up a turn.
+      const left = job.again_left - Number(this.sendReminder(job))
+      db.exec(
+        'UPDATE jobs SET again_left=?,again_at=? WHERE id=?',
+        left,
+        left ? now + job.again!.every * 1000 : null,
+        job.id,
+      )
+    }
   }
 
   private tomorrow() {
@@ -1151,10 +1175,24 @@ export class Coordinator {
   private remind(job: Job) {
     const db = this.store
     if (!job.schedule) db.exec("UPDATE jobs SET state='finished' WHERE id=?", job.id)
+    if (job.again)
+      db.exec(
+        'UPDATE jobs SET again_at=?,again_left=? WHERE id=?',
+        this.now() + job.again.every * 1000,
+        job.again.times,
+        job.id,
+      )
+    this.sendReminder(job)
+  }
+
+  /** Returns whether there was something to send. */
+  private sendReminder(job: Job): boolean {
+    const db = this.store
     // One that is still waiting, for the end of quiet hours for example, is enough.
-    if (db.one("SELECT 1 FROM outbox WHERE job=? AND status='queued'", job.id)) return
+    if (db.one("SELECT 1 FROM outbox WHERE job=? AND status='queued'", job.id)) return false
     // Someone who picks a time of day means it, whatever the quiet hours are.
     this.tell(job.objective, { job, now: !!job.schedule && 'times' in job.schedule })
+    return true
   }
 
   /** Synchronous claims, separate asynchronous lanes for chat, workers and delivery. */
@@ -1465,6 +1503,9 @@ export class Coordinator {
       checkEvery: job.check_every ? describeSchedule({ every: job.check_every }) : undefined,
       urgent: job.urgent ? true : undefined,
       reminder: job.reminder ? true : undefined,
+      again: job.again
+        ? `sent again ${describeSchedule({ every: job.again.every })} until they write something, at most ${job.again.times} times`
+        : undefined,
       tools: job.tools.length ? job.tools : undefined,
       logins: job.logins.length ? job.logins : undefined,
     }
@@ -1506,9 +1547,18 @@ export class Coordinator {
         const reports = this.reports(this.find(call.args.job).id, 3)
         return reports.length ? JSON.stringify(reports) : `Job ${call.args.job} has no reports yet.`
       }
+      if (call.name === 'search_chat') {
+        const found = this.store.searchChat(call.args.words, turn.id).map(({ who, body, at, job }) => ({
+          who,
+          at: localTime(at, this.timezone),
+          job: job ?? undefined,
+          text: clip(body, 800),
+        }))
+        return found.length ? JSON.stringify(found) : 'Nothing in the chat has any of those words.'
+      }
       if (call.name === 'look_at') {
         const picture = this.store.picture(call.args.picture)
-        if (!picture) throw new Refusal(`There is no picture ${call.args.picture}, or it is too old and was removed.`)
+        if (!picture || picture.name) throw new Refusal(`There is no picture ${call.args.picture}, or it is too old and was removed.`)
         return picture
       }
       if (call.name === 'stay_quiet') {
@@ -1707,7 +1757,7 @@ export class Coordinator {
       db.queue('summary', '')
   }
 
-  /** Sends the pictures a report came with, after the text about it. */
+  /** Sends the pictures and files a report came with, after the text about it. */
   private showPictures(report: number, about: { job?: Job; report: number | null; now: boolean }) {
     for (const { id, caption } of this.store.rows<{ id: number; caption: string }>(
       'SELECT id,caption FROM pictures WHERE turn=? AND length(data)>0 ORDER BY id',
@@ -1943,9 +1993,11 @@ export class Coordinator {
 
   private async send(delivery: Delivery) {
     let messageId: string
+    let picture: Picture | undefined
     try {
-      const signal = AbortSignal.any([this.halt.signal, AbortSignal.timeout(30_000)])
-      const picture = delivery.picture ? this.store.picture(delivery.picture) : undefined
+      // A file of 10 MB takes a while on a slow line.
+      const signal = AbortSignal.any([this.halt.signal, AbortSignal.timeout(delivery.picture ? 120_000 : 30_000)])
+      picture = delivery.picture ? this.store.picture(delivery.picture) : undefined
       messageId = (await this.channel.send(delivery.body, signal, picture)).messageId
     } catch (error) {
       const { outcome, retryAfterSeconds } = (error ?? {}) as SendFailure
@@ -1953,7 +2005,8 @@ export class Coordinator {
         if (outcome === 'unsent') this.store.exec("UPDATE outbox SET status='queued' WHERE id=?", delivery.id)
         else if (outcome === 'rejected' && delivery.picture)
           this.store.exec(
-            "UPDATE outbox SET status='queued',picture=NULL,body='(A picture that could not be sent: '||body||')' WHERE id=?",
+            "UPDATE outbox SET status='queued',picture=NULL,body=? WHERE id=?",
+            `(A ${picture?.name ? 'file' : 'picture'} that could not be sent: ${delivery.body})`,
             delivery.id,
           )
         else {

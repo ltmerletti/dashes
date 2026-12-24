@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { AgentRuntime, CheckResult, ToolHandler, ToolSpec, TurnInput, TurnResult } from '../contracts.js'
 import type { Logins } from '../logins.js'
 import type { DockerWorkspace, WorkspaceRun } from '../workspace/docker-workspace.js'
@@ -345,14 +345,22 @@ export class SandboxRuntime implements AgentRuntime {
   }
 }
 
-/** Reads the pictures a report names out of the sandbox. */
+/** Reads the pictures and files a report names out of the sandbox. */
 async function takePictures(run: WorkspaceRun, args: unknown): Promise<TurnResult['pictures']> {
-  if (!(args as { pictures?: unknown } | undefined)?.pictures) return undefined
-  const taken = []
-  for (const { path, caption } of parseReport('finish', args).pictures ?? []) {
+  const named = args as { pictures?: unknown; files?: unknown } | undefined
+  if (!named?.pictures && !named?.files) return undefined
+  const { pictures = [], files = [] } = parseReport('finish', args)
+  const taken: NonNullable<TurnResult['pictures']> = []
+  for (const { path, caption } of pictures) {
     const file = await run.execute({ op: 'look', path })
     if (file.exitCode !== 0) throw new Error(`Could not read the picture ${path}: ${file.stderr.trim()}`)
     taken.push({ ...seen(file.stdout), caption })
+  }
+  for (const { path, caption } of files) {
+    const file = await run.execute({ op: 'take', path })
+    if (file.exitCode !== 0) throw new Error(`Could not read the file ${path}: ${file.stderr.trim()}`)
+    if (!file.stdout) throw new Error(`The file ${path} is empty`)
+    taken.push({ type: 'application/octet-stream', name: basename(path), data: file.stdout, caption })
   }
   return taken
 }

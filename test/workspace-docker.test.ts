@@ -380,15 +380,8 @@ describe.runIf(enabled)('Docker worker isolation', () => {
         op: 'shell',
         command: 'curl -sS --max-time 5 -H "X-Secret: topsecret-hdr" "http://169.254.169.254/secret-path?tok=topsecret-q" >/dev/null || true',
       })
-      const proxyList = await cli(
-        ['ps', '--filter', 'label=dashes.workspace=true', '--format', '{{.Names}}'],
-        { timeoutMs: 10_000, outputBytes: 4096 },
-      )
-      const proxyNames = proxyList.stdout
-        .toString('utf8')
-        .split('\n')
-        .filter((n) => n.startsWith('dashes-proxy-'))
-      expect(proxyNames.length).toBeGreaterThanOrEqual(2)
+      const proxyNames = [...new Set(mine)].filter((n) => n.startsWith('dashes-proxy-'))
+      expect(proxyNames).toHaveLength(2)
       let sawLog = false
       for (const pName of proxyNames) {
         const logs = await cli(['logs', pName], { timeoutMs: 10_000, outputBytes: 64 * 1024 })
@@ -715,6 +708,11 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 8080), Site).serve_forever()
         expect([path, refused.exitCode === 0, refused.stdout]).toEqual([path, false, ''])
         expect(refused.stderr).not.toBe('')
       }
+      // A file for the owner may be larger, up to 10 MB.
+      const file = await run.execute({ op: 'take', path: 'big.jpg' })
+      expect(Buffer.from(file.stdout, 'base64')).toEqual(Buffer.alloc(4_000_000))
+      await shell(run, 'head -c 11000000 /dev/zero > huge.zip')
+      expect((await run.execute({ op: 'take', path: 'huge.zip' })).stderr).toMatch(/exceeds size limit/)
     } finally {
       await run.cancel()
       await rm(stateDir, { recursive: true, force: true })
