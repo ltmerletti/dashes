@@ -120,6 +120,8 @@ The worker of a repeating Job can leave a shell command in its report. `SandboxR
 | Exit 0 with output | The output is noted, the files are saved, and an agent run starts with the output in its prompt. It is kept until an agent run has dealt with it. |
 | Any other exit, 2 minutes over, or files that cannot be saved | A failed check. Its changes to the files are dropped. It runs again within 5 minutes, and the third failure in a row starts an agent run with the error. |
 
+A new or changed check is on trial for three full agent runs. In each, and in the daily one after that, the agent does the whole Job as if there were no check, runs it as well, and has to list what it missed in `check_missed`. An empty list counts as one good run. With anything in it, the report is refused until it brings a different check or drops the old one.
+
 The output is noted before the files are saved. If Dashes stops in between, the check runs again and lines that are already noted are not added twice. The code is in `src/checks.ts` and `runCheck` in `src/coordinator.ts`.
 
 ## Configurable limits and defaults
