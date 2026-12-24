@@ -3,9 +3,11 @@ import { homedir, userInfo } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { runCommand } from './commands.js'
+import { comesUp } from './health.js'
 
 const LABEL = 'com.dashes.service'
 const UNIT = 'dashes.service'
+const LATE = 'Installed the Dashes service, but it has not come up yet. The logs say why.'
 
 export interface ServiceOptions {
   platform?: NodeJS.Platform
@@ -15,6 +17,8 @@ export interface ServiceOptions {
   username?: string
   uid?: number
   env?: NodeJS.ProcessEnv
+  /** How long a started service gets to come up. */
+  startMs?: number
 }
 export interface Report {
   ok: boolean
@@ -184,17 +188,23 @@ async function install(home: string, options: ServiceOptions): Promise<Report> {
     const plist = plistPath(ctx)
     mkdirSync(dirname(plist), { recursive: true })
     writeFileSync(plist, launchdPlist(home, options), { mode: 0o600 })
+    const before = Date.now()
     const start = await reload(ctx, plist)
     if (start.status !== 0) {
       const detail = firstLine(start.stderr || start.stdout)
       return { ok: false, lines: [`Could not start the service with launchd.${detail ? ` ${detail}` : ''}`] }
     }
-    lines.push('Installed and started the Dashes service.', `Plist: ${plist}`, `Logs: ${logPath(home)}`)
-    return { ok: true, lines }
+    const up = await comesUp(home, before, options.startMs)
+    lines.push(up ? 'Installed and started the Dashes service.' : LATE, `Plist: ${plist}`, `Logs: ${logPath(home)}`)
+    // Such a program just waits until somebody answers.
+    if (!up && ['Documents', 'Desktop', 'Downloads'].some((name) => ctx.cliPath.startsWith(join(ctx.userHome, name) + '/')))
+      lines.push('macOS asks before a background program may open that folder. Look for a window that asks about "node" and allow it, or move Dashes to another folder.')
+    return { ok: up, lines }
   }
   const unit = unitPath(ctx)
   mkdirSync(dirname(unit), { recursive: true })
   writeFileSync(unit, systemdUnit(home, options), { mode: 0o600 })
+  const before = Date.now()
   const commands: [string, string[]][] = [
     ['systemctl', ['--user', 'daemon-reload']],
     ['systemctl', ['--user', 'enable', UNIT]],
@@ -207,11 +217,12 @@ async function install(home: string, options: ServiceOptions): Promise<Report> {
       return { ok: false, lines: [`systemd did not accept the service.${detail ? ` ${detail}` : ''}`] }
     }
   }
-  lines.push('Installed and started the Dashes service.', `Unit: ${unit}`, `Logs: journalctl --user -u ${UNIT}`)
+  const up = await comesUp(home, before, options.startMs)
+  lines.push(up ? 'Installed and started the Dashes service.' : LATE, `Unit: ${unit}`, `Logs: journalctl --user -u ${UNIT}`)
   const linger = await runCommand('loginctl', ['show-user', ctx.username, '-p', 'Linger', '--value'])
   if (linger.status !== 0 || !linger.stdout.trim().endsWith('yes'))
     lines.push(`Dashes stops when you log out until lingering is on. Run: sudo loginctl enable-linger ${ctx.username}`)
-  return { ok: true, lines }
+  return { ok: up, lines }
 }
 
 /** launchd refuses to load a service while the old one is still stopping, which can take a while. */
