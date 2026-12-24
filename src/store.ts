@@ -31,6 +31,10 @@ export interface Job {
   asked: string | null
   /** 1 if `objective` is a text to send to the owner when it is due, which takes no worker. */
   reminder: number
+  /** How often the owner wants it checked, in seconds, if that is faster than an agent can run. */
+  check_every: number | null
+  /** What a check printed, until an agent run has dealt with it. */
+  found: string | null
 }
 export interface Turn {
   id: number
@@ -45,6 +49,8 @@ export interface Turn {
   not_before: number
   /** The worker turn a review is about. */
   report: number | null
+  /** For a worker, what a check had printed when the run started. */
+  found: string | null
 }
 export interface Delivery {
   id: number
@@ -129,6 +135,15 @@ const migrations = [
   ALTER TABLE outbox ADD COLUMN picture INTEGER REFERENCES pictures(id);`,
 
   `ALTER TABLE jobs ADD COLUMN corrections TEXT NOT NULL DEFAULT '[]';`,
+
+  `CREATE TABLE checks (
+    job INTEGER PRIMARY KEY REFERENCES jobs(id), command TEXT NOT NULL, rule TEXT NOT NULL,
+    every INTEGER, due INTEGER NOT NULL, runs INTEGER NOT NULL DEFAULT 0, since INTEGER NOT NULL,
+    last INTEGER, failures INTEGER NOT NULL DEFAULT 0, error TEXT, unsaved INTEGER NOT NULL DEFAULT 0
+  );
+  ALTER TABLE jobs ADD COLUMN check_every INTEGER;
+  ALTER TABLE jobs ADD COLUMN found TEXT;
+  ALTER TABLE turns ADD COLUMN found TEXT;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */

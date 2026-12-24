@@ -15,6 +15,7 @@ Findings from the 12-hour test on December 22 and 23, 2026 (35 Jobs, 370 finishe
 - What a review corrects stays with the Job and is shown to every later run, so an old rule does not come back. A review that fails no longer counts as a look.
 - A quiet report has to say which rule it used and what came closest, so the review has something to check.
 - Setup asks for quiet hours.
+- A repeating Job can leave a small check that Dashes runs on its own clock without a model. An agent starts only when it finds something, when it fails three times, and once a day.
 - The browser image knows older timezone names such as `America/Indianapolis`.
 
 ## Logins and keys
@@ -37,10 +38,8 @@ Findings from the 12-hour test on December 22 and 23, 2026 (35 Jobs, 370 finishe
 
 ## Fast checks without an agent
 
-- [ ] **Let a Job leave a small check that Dashes runs on its own clock**, in the same container setup, without a model. It wakes the agent only when the check says something happened. Needed for anything faster than the 5-minute minimum, such as a price crossing a line or auctions in their last 15 minutes. 223 of the 370 runs were quiet and finished in under a minute, so it would also remove most agent runs.
-  - Text on crossing the line, not on every tick below it. Set a line for "back above".
-  - Report a check that fails several times in a row.
-  - Prefer an API or stream to reloading a page.
+- [ ] Try quick checks live, with real models writing them, and see how many leave a good one.
+- [ ] Let a check listen to a stream. Now each one starts a container, which is too slow for anything under a minute.
 - [ ] Different speeds inside one Job: main sites hourly, a wide search every four hours, news daily.
 
 ## Smaller

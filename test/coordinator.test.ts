@@ -73,6 +73,9 @@ function setup(agents: Agents = {}, options: CoordinatorOptions & { at?: string 
         ...(typeof reply === 'string' ? { text: reply } : reply),
       }
     },
+    async check() {
+      throw new Error('These tests leave no checks')
+    },
   }
   const channel = {
     send: vi.fn(async (text: string, _signal?: AbortSignal, _picture?: Picture) => ({

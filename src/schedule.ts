@@ -9,6 +9,10 @@ export interface QuietHours {
 }
 
 const DAY = 86_400_000
+
+/** The seconds in an interval like "30m" or "2d". */
+export const parseEvery = (every: string) =>
+  parseInt(every) * { s: 1, m: 60, h: 3600, d: 86_400 }[every.slice(-1)]!
 const clocks = new Map<string, Intl.DateTimeFormat>()
 
 /** The local date and time at an instant, encoded as if it were UTC. */

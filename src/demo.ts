@@ -52,6 +52,9 @@ export async function demo(log: (line: string) => void = console.log) {
       })
       return { ...main, text: "I'll compare them every minute and text you if anything changes." }
     },
+    async check() {
+      throw new Error('The demo leaves no checks')
+    },
   }
   const app = new Coordinator(store, runtime, channel, {
     now: () => time,

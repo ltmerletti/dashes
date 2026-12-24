@@ -56,7 +56,7 @@ The commands are there for when you want an answer without waiting for the agent
 | `/retry`, `/skip` | Retry or drop something that got stuck |
 | `/help` | List the commands |
 
-Two tasks run at once and the rest wait in a queue. What you ask for goes before scheduled runs, and there is a third place for it when both are taken. Repeating jobs can run every five minutes at most. Results that come in during quiet hours, midnight to 8 AM unless you chose others, are sent when they end.
+Two tasks run at once and the rest wait in a queue. What you ask for goes before scheduled runs, and there is a third place for it when both are taken. A repeating job starts an agent every five minutes at most, and a quick check can run every minute. Results that come in during quiet hours, midnight to 8 AM unless you chose others, are sent when they end.
 
 You can send photos over Telegram, and jobs can send photos back, such as a picture of a listing. Dashes can't read voice messages, videos or other files yet, and says so if you send one.
 
@@ -71,6 +71,8 @@ You text with the main agent. When you ask a question or give it a task, it star
 The main agent gives each worker one goal and the tools for it. Every worker has a shell, Python and Node, and some also get Chrome, for sites like Facebook Marketplace that need it. Every worker also sees what you wrote, word for word. If the report falls short of the goal, the main agent sends the work back with a note on what's missing.
 
 If you want something watched or done regularly, it becomes a repeating job. Dashes keeps the schedule itself and starts a new worker each time the job is due, with the files and notes from the last run. No agent runs in between. That worker is in charge of the job. It decides what's worth telling the main agent, and when there is a lot to go through it splits the work between helpers, three at a time, and later ones get what earlier ones learned. If the server was off, the job runs once when Dashes is back.
+
+When a script can tell whether something is new, the worker leaves one behind as a quick check. "Let me know when they add a new model" becomes a small script that compares the list with a saved one. Dashes runs it on the job's schedule in the job's container, without a model, and starts an agent only when it prints something. After three failures in a row an agent comes to repair it, and an agent still does the whole job once a day. `/status` shows how often it has checked.
 
 You can ask what a job has got through and what it has cost.
 

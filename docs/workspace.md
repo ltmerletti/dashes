@@ -77,6 +77,18 @@ The defaults are `/usr/local/bin/docker`, `/var/run/docker.sock`, and `python:3.
 | Checkpoint | Stops background processes, streams a tar archive of the files to disk, keeps symlinks without following them, skips special files with warnings (capped at 50 detailed lines plus a summary count), removes worker (and proxy/network), then atomically renames the archive into place. |
 | Cancel | Revokes the run, aborts active commands, force-removes the worker container, force-removes the proxy container, removes the internal network, and removes the lock file. The last promoted checkpoint remains intact. |
 
+## Quick checks
+
+The worker of a repeating Job can leave a shell command in its report. `SandboxRuntime.check` runs it from `/workspace` in a new container with the same image, limits and network filter as a worker run, but without a T3 project or a worker's place. At most two run at once, and never next to another run of the same Job.
+
+| Result | What happens |
+| --- | --- |
+| Exit 0, no output | Nothing new. The files are saved and only a count is kept. |
+| Exit 0 with output | The output is noted, the files are saved, and an agent run starts with the output in its prompt. It is kept until an agent run has dealt with it. |
+| Any other exit, 2 minutes over, or files that cannot be saved | A failed check. Its changes to the files are dropped. It runs again within 5 minutes, and the third failure in a row starts an agent run with the error. |
+
+The output is noted before the files are saved. If Dashes stops in between, the check runs again and lines that are already noted are not added twice. The code is in `src/checks.ts` and `runCheck` in `src/coordinator.ts`.
+
 ## Configurable limits and defaults
 
 All options are validated with Zod in `DockerWorkspace`.
