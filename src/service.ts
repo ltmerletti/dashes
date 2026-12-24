@@ -5,6 +5,7 @@ import { readPrivate, replacePrivate, settings, type Settings } from './config.j
 import { startGate } from './gate.js'
 import { Coordinator, type CoordinatorOptions } from './coordinator.js'
 import { startHeartbeat } from './ops/health.js'
+import { Logins } from './logins.js'
 import { leadTools, mainTools, workerTools } from './protocol.js'
 import { SandboxRuntime } from './sandbox/runtime.js'
 import { Store } from './store.js'
@@ -22,6 +23,7 @@ export const browserLimits = {
   pidsLimit: 1024,
   openFiles: 8192,
   tmpSizeMb: 512,
+  loginSizeMb: 512,
   egress: {
     requestTimeoutMs: 300_000,
     maxConnections: 200,
@@ -96,6 +98,7 @@ export function createService(
     workspaceSizeMb: disk(sandbox.browserMemoryMb),
     ...browserLimits,
   })
+  const logins = new Logins(home)
   const slots = [...config.workerProjects, ...(config.spareProject ? [config.spareProject] : [])]
   // Each needs the other: T3 asks which project a Job's run was given, and the sandbox starts T3 turns.
   const t3 = t3Runtime(config, token, (jobId) => runtime.projectForJob(jobId))
@@ -109,6 +112,7 @@ export function createService(
     leadTools,
     workspace,
     browserWorkspace,
+    logins,
   })
   const app = new Coordinator(store, runtime, channel, {
     maxWorkers: config.workerProjects.length,
@@ -123,6 +127,7 @@ export function createService(
       replacePrivate(home, 'config.json', JSON.stringify({ ...now, spendingLimits }, null, 2) + '\n')
     },
     turnTimeoutMs: sandbox.minutes * 60_000,
+    logins,
     ...options,
   })
   return {

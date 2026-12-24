@@ -1,4 +1,4 @@
-import { readdir, mkdtemp, rm } from 'node:fs/promises'
+import { readdir, readFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, test, vi } from 'vitest'
@@ -275,11 +275,13 @@ describe.runIf(enabled)('Docker worker isolation', () => {
     )
     const workspace = new DockerWorkspace({ stateDir, ...opts, egress: true })
     const runs: WorkspaceRun[] = []
-    // Another Dashes on this computer has containers of its own.
-    const before = await listLabeledResources(stateDir)
     try {
       const [a, b] = await Promise.all([workspace.open('egress-a'), workspace.open('egress-b')])
       runs.push(a, b)
+      // Other tests and another Dashes on this computer have containers of their own.
+      const locks = await Promise.all(['a', 'b'].map((job) => readFile(join(stateDir, `egress-${job}.lock`), 'utf8')))
+      const mine = locks.join().match(/dashes-(worker|proxy|net)-[0-9a-f-]{36}/g)!
+      expect(mine).toHaveLength(6)
 
       // Inspect exact container/network topology and Docker gateway IPs.
       const netInspect = await cli(
@@ -415,8 +417,8 @@ describe.runIf(enabled)('Docker worker isolation', () => {
       await b.checkpoint()
       runs.length = 0
       const leftovers = await listLabeledResources(stateDir)
-      expect(leftovers.containers.filter((name) => !before.containers.includes(name))).toEqual([])
-      expect(leftovers.networks.filter((name) => !before.networks.includes(name))).toEqual([])
+      expect(leftovers.containers.filter((name) => mine.includes(name))).toEqual([])
+      expect(leftovers.networks.filter((name) => mine.includes(name))).toEqual([])
       const files = await readdir(stateDir)
       expect(files.filter((f) => f.endsWith('.lock'))).toEqual([])
     } finally {

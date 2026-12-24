@@ -13,6 +13,7 @@ import { health } from './ops/health.js'
 import { serviceCommand } from './ops/service.js'
 import { update } from './ops/update.js'
 import { createService, t3Runtime } from './service.js'
+import { Logins, siteName } from './logins.js'
 import { configure, findOnPath } from './setup.js'
 import { Store } from './store.js'
 import { T3LoginError, T3RuntimeError, loginToT3 } from './t3/index.js'
@@ -32,6 +33,7 @@ const help = `Dashes · one assistant you can text
   health     Check Dashes, Docker, T3 and disk space
   update     Pull and build the latest version
   login      Sign in to T3 again
+  logins     List saved logins for sites. Also: logins add SITE, logins remove SITE
   inspect    Show recent turns and messages
   backup     Save state to the backups folder, or a chosen folder
   restore    Put a backup back, with Dashes stopped
@@ -221,6 +223,24 @@ function show(report: { ok: boolean; lines: string[] }) {
   if (!report.ok) process.exitCode = 1
 }
 
+async function manageLogins(home: string, [action, name, ...rest]: string[]) {
+  const logins = new Logins(home)
+  if (!action) return console.log(logins.sites().join('\n') || 'No logins saved. Add one with `dashes logins add example.com`.')
+  if (!['add', 'remove'].includes(action) || !name || rest.length)
+    throw new Usage('Use `dashes logins`, `dashes logins add example.com` or `dashes logins remove example.com`.')
+  const site = siteName(name)
+  if (!site) throw new Usage(`${name} is not a site. Write it like example.com.`)
+  if (action === 'remove') {
+    if (!logins.remove(site)) throw new Usage(`There is no login for ${site}.`)
+    return console.log(`Removed ${site}. A job that is signed in there stays so until the site ends that. To end it now, sign out everywhere on the site.`)
+  }
+  const username = await ask(`Username or email for ${site}:`)
+  const password = await ask('Password:', { hidden: true })
+  if (!username || !password) throw new Usage('Nothing was saved, because one of them was empty.')
+  logins.save(site, username, password)
+  console.log(`Saved. Jobs you ask for something that needs ${site} can now sign in there.`)
+}
+
 async function serve(home: string, command: 'chat' | 'run', signal: AbortSignal) {
   const config = settings.parse(JSON.parse(readPrivate(home, 'config.json')))
   const { token, expiresAt } = signIn.parse(JSON.parse(readPrivate(home, 't3.json')))
@@ -261,6 +281,7 @@ async function serve(home: string, command: 'chat' | 'run', signal: AbortSignal)
 async function main([command, ...rest]: string[]) {
   process.umask(0o077)
   if (!command || command === '--help' || command === 'help') return console.log(help)
+  if (command === 'logins') return manageLogins(privateDir(), rest)
   const commands = ['setup', 'check', 'chat', 'pair', 'run', 'service', 'health', 'update', 'login', 'inspect', 'backup', 'restore', 'demo']
   const [least, most] = { service: [1, 1], restore: [1, 1], backup: [0, 1] }[command] ?? [0, 0]
   if (!commands.includes(command) || rest.length < least! || rest.length > most!)

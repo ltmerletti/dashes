@@ -20,6 +20,8 @@ const PROXY_PORT = 3128
 const MANAGEMENT = { timeoutMs: 12_000, outputBytes: 64 * 1024 }
 const CHECKPOINT_TIMEOUT_MS = 300_000
 const WORKER_USER = '1000:1000'
+/** Fills in the owner's logins. The worker is another user, so it cannot look into its processes and files. */
+const LOGIN_USER = '1001:1001'
 const jobSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/)
 const text = (bytes: number) => z.string().refine((value) => Buffer.byteLength(value) <= bytes)
 /** Agents write /workspace/notes.md as often as notes.md. Both mean the same file. */
@@ -64,6 +66,8 @@ export interface WorkspaceRun {
   /** Trusted controller only. Promote this run after its result and Job revision are accepted. */
   checkpoint(): Promise<void>
   cancel(): Promise<void>
+  /** Trusted controller only. Starts what signs in for the worker, and answers its questions. */
+  serveLogins?(answer: (line: string) => Promise<string>): void
 }
 
 export interface DockerWorkspaceOptions {
@@ -79,6 +83,8 @@ export interface DockerWorkspaceOptions {
   pidsLimit?: number
   workspaceSizeMb?: number
   tmpSizeMb?: number
+  /** Space for the browser that signs in, which runs as another user. Left out, there is none. */
+  loginSizeMb?: number
   openFiles?: number
   checkpointMaxBytes?: number
   egress?: boolean | EgressOptions
@@ -99,6 +105,7 @@ interface ResolvedWorkspaceConfig {
   pidsLimit: number
   workspaceSizeMb: number
   tmpSizeMb: number
+  loginSizeMb: number | undefined
   openFiles: number
   checkpointMaxBytes: number
   egress: ResolvedEgressOptions
@@ -121,6 +128,7 @@ const optionsSchema = z.strictObject({
   pidsLimit: z.number().int().min(16).max(4096).default(256),
   workspaceSizeMb: z.number().int().min(4).max(2048).default(128),
   tmpSizeMb: z.number().int().min(4).max(1024).default(64),
+  loginSizeMb: z.number().int().min(4).max(1024).optional(),
   openFiles: z.number().int().min(64).max(65_536).default(512),
   checkpointMaxBytes: z
     .number()
@@ -252,6 +260,7 @@ export class DockerWorkspace {
       pidsLimit: parsed.pidsLimit,
       workspaceSizeMb: parsed.workspaceSizeMb,
       tmpSizeMb: parsed.tmpSizeMb,
+      loginSizeMb: parsed.loginSizeMb,
       openFiles: parsed.openFiles,
       checkpointMaxBytes: parsed.checkpointMaxBytes ?? defaultCheckpointBytes,
       egress,
@@ -509,7 +518,10 @@ export class DockerWorkspace {
             `--ulimit=nofile=${config.openFiles}:${config.openFiles}`,
             `--ulimit=fsize=${fsizeBytes}:${fsizeBytes}`,
             `--tmpfs=/workspace:rw,nosuid,nodev,exec,size=${config.workspaceSizeMb}m,nr_inodes=${workspaceInodes},uid=1000,gid=1000,mode=0700`,
-            `--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=${config.tmpSizeMb}m,nr_inodes=${tmpInodes},uid=1000,gid=1000,mode=0700`,
+            `--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=${config.tmpSizeMb}m,nr_inodes=${tmpInodes},${config.loginSizeMb ? 'uid=0,gid=0,mode=1777' : 'uid=1000,gid=1000,mode=0700'}`,
+            ...(config.loginSizeMb
+              ? [`--tmpfs=/login:rw,nosuid,nodev,noexec,size=${config.loginSizeMb}m,uid=1001,gid=1001,mode=0711`]
+              : []),
             '--env=HOME=/workspace',
             '--env=TMPDIR=/tmp',
             '--env=LANG=C.UTF-8',
@@ -713,6 +725,32 @@ class DockerRun implements WorkspaceRun {
     } finally {
       this.active = undefined
     }
+  }
+
+  serveLogins(answer: (line: string) => Promise<string>) {
+    const command = [
+      'exec',
+      '--interactive',
+      '--user',
+      LOGIN_USER,
+      '--workdir',
+      '/login',
+      // Chrome would trust certificates and settings that it finds in the worker's folder.
+      '--env',
+      'HOME=/login',
+      '--env',
+      'TMPDIR=/login',
+      this.name,
+      '/usr/local/bin/node',
+      '/opt/browser/login-server.js',
+    ]
+    // It ends with the container. Until then `browse --login` says so if it is not there.
+    void this.docker(command, {
+      timeoutMs: this.config.runSeconds * 1000,
+      outputBytes: MANAGEMENT.outputBytes,
+      signal: this.signal,
+      answer,
+    }).catch(() => undefined)
   }
 
   checkpoint(): Promise<void> {

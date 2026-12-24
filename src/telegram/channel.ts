@@ -137,6 +137,10 @@ export class TelegramChannel implements Channel {
     return this.api.sendMessage({ chatId: this.chatId, text, ...(picture && { picture }) }, signal)
   }
 
+  remove(messageId: string, signal: AbortSignal): Promise<void> {
+    return this.api.deleteMessage(this.chatId, messageId, signal)
+  }
+
   /** Photos sent in one go arrive as separate messages in a row. They are one message to the owner. */
   private together(updates: TelegramUpdate[]): TelegramUpdate[][] {
     const groups: TelegramUpdate[][] = []

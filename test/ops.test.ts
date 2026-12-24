@@ -189,6 +189,25 @@ describe('service install', () => {
     expect(report.lines.join('\n')).toContain(join(home, 'service.log'))
   })
 
+  it('starts Dashes again after a crash and keeps what it says in the log', async () => {
+    const home = temporary('dashes-supervised-')
+    const cli = join(home, 'cli.mjs')
+    // Crashes the first time and stops by itself the second.
+    writeFileSync(
+      cli,
+      `import { existsSync, writeFileSync } from 'node:fs'
+      const again = existsSync('${home}/ran')
+      writeFileSync('${home}/ran', '')
+      console.log((again ? 'second' : 'first') + ' ' + process.argv[2])
+      process.exit(again ? 0 : 1)`,
+    )
+    const plist = launchdPlist(home, serviceOptions({ platform: 'darwin', nodePath: process.execPath, cliPath: cli }))
+    const args = [...plist.split('ProgramArguments')[1]!.split('</array>')[0]!.matchAll(/<string>(.*)<\/string>/g)].map(([, arg]) => arg!)
+    const ended = spawnSync(args[0]!, ['src/ops/supervisor.ts', ...args.slice(2)], { encoding: 'utf8' })
+    expect(ended.status).toBe(0)
+    expect(readFileSync(join(home, 'service.log'), 'utf8')).toBe('first run\nsecond run\n')
+  }, 15_000)
+
   it('removes the unit and says where logs and status are', async () => {
     const home = setupHome()
     const options = serviceOptions()

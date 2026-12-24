@@ -5,12 +5,14 @@ import {
   type AgentRuntime,
   type Channel,
   type Inbound,
+  type LoginGrant,
   type SendFailure,
   type ToolHandler,
   type TurnInput,
   type TurnResult,
   type WorkerTool,
 } from './contracts.js'
+import { siteName, type Logins } from './logins.js'
 import {
   ownerPrompt,
   parseMainCall,
@@ -69,6 +71,8 @@ export interface CoordinatorOptions {
   saveSpendingLimits?: (limits: SpendingLimits) => void
   /** Each channel numbers its own updates. */
   channelName?: string
+  /** The logins the owner saved. */
+  logins?: Logins
 }
 
 interface Failure {
@@ -93,6 +97,8 @@ interface Made {
   quiet?: boolean
   /** The review sent the work back, so it is running again. */
   again?: boolean
+  /** Passwords the owner sent in this turn, which must not be repeated or kept. */
+  secrets?: string[]
 }
 interface Change {
   name?: string
@@ -102,12 +108,14 @@ interface Change {
   checkEvery?: number | null
   urgent?: boolean
   tools?: WorkerTool[]
+  logins?: string[]
 }
 /** What a new Job consists of. */
 interface Work {
   name: string
   task: string
   tools?: WorkerTool[]
+  logins?: string[]
   schedule?: Schedule
   checkEvery?: number | null
   urgent?: boolean
@@ -168,6 +176,18 @@ function split(text: string): string[] {
 
 const dollars = (amount: number) => `$${amount.toFixed(amount > 0 && amount < 0.1 ? 3 : 2)}`
 const LIST = ' at list price, which a subscription covers'
+/** Signing in takes the browser. */
+const withBrowser = (tools: WorkerTool[], logins: string[]): WorkerTool[] =>
+  logins.length && !tools.includes('browser') ? [...tools, 'browser'] : tools
+
+/** Takes secrets out of every text in a value. */
+function conceal<T>(value: T, secrets: string[] = []): T {
+  if (typeof value === 'string') return secrets.reduce((text, secret) => text.replaceAll(secret, '[password]'), value as string) as T
+  if (Array.isArray(value)) return value.map((item) => conceal(item, secrets)) as T
+  if (value && typeof value === 'object')
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, conceal(item, secrets)])) as T
+  return value
+}
 
 const LOST = 'One of my messages may not have reached you. Want me to send it again?'
 
@@ -221,6 +241,8 @@ export class Coordinator {
   private readonly offsetKey: string
   private limits: SpendingLimits
   private readonly saveLimits: (limits: SpendingLimits) => void
+  private readonly logins: Logins | undefined
+  private readonly chat: string
 
   constructor(
     readonly store: Store,
@@ -241,6 +263,8 @@ export class Coordinator {
     this.maxMainTurns = options.maxMainTurns ?? 40
     this.limits = options.spendingLimits ?? { perDay: null, perJob: null }
     this.saveLimits = options.saveSpendingLimits ?? (() => undefined)
+    this.logins = options.logins
+    this.chat = options.channelName === 'telegram' ? 'Telegram and T3' : 'T3'
     this.offsetKey = options.channelName ? `offset:${options.channelName}` : 'offset'
     this.checks = new Checks(store, this.now, this.timezone, this.minIntervalSeconds)
     localTime(0, this.timezone) // Fail now rather than on the first message if the name is wrong.
@@ -279,7 +303,7 @@ export class Coordinator {
       if (event.unread === 'photo') this.tell("I couldn't open a photo you sent. Try sending it again, or a smaller one.")
       else if (event.unread) this.tell(`I can only read text and photos, so I couldn't open the ${event.unread}.`)
       if (event.pictures?.length) {
-        db.addPictures(db.queue('owner', event.text, { replyTo: event.replyTo }), event.pictures, this.now())
+        db.addPictures(db.queue('owner', event.text, { replyTo: event.replyTo, message: event.messageId }), event.pictures, this.now())
         return this.warnIfStuck()
       }
       if (!event.text) return
@@ -288,7 +312,7 @@ export class Coordinator {
       if (event.text.trim().toLowerCase() === 'stop')
         return this.command(() => this.control('stop', this.stopTarget(event)))
       if (this.answer(event)) return
-      db.queue('owner', event.text, { replyTo: event.replyTo })
+      db.queue('owner', event.text, { replyTo: event.replyTo, message: event.messageId })
       this.warnIfStuck()
     })
     this.tick()
@@ -517,8 +541,13 @@ export class Coordinator {
     const schedule = change.schedule ?? job.schedule
     const open = job.state === 'active' || job.state === 'paused'
     const objective = change.objective ?? job.objective
-    const tools = JSON.stringify(change.tools ?? job.tools)
-    const rewritten = open && (objective !== job.objective || tools !== JSON.stringify(job.tools))
+    const logins = change.logins ?? job.logins
+    const tools = JSON.stringify(withBrowser(change.tools ?? job.tools, logins))
+    const rewritten =
+      open &&
+      (objective !== job.objective ||
+        tools !== JSON.stringify(job.tools) ||
+        JSON.stringify(logins) !== JSON.stringify(job.logins))
     // The new instructions or tools replace a run that was due or in progress, so that run is owed again.
     const owed = rewritten && (job.retry_at !== null || this.liveRun(job.id) !== undefined)
     if (rewritten) this.invalidate(job)
@@ -528,12 +557,13 @@ export class Coordinator {
       due = owed ? this.firstRun(change.schedule, job.reminder) : nextRun(change.schedule, now, now, this.timezone)
     else if (owed) due = now
     db.exec(
-      `UPDATE jobs SET name=?,state=?,objective=?,tools=?,schedule=?,check_every=?,urgent=?,due=?,
+      `UPDATE jobs SET name=?,state=?,objective=?,tools=?,logins=?,schedule=?,check_every=?,urgent=?,due=?,
       failures=0,retry_at=NULL WHERE id=?`,
       change.name ?? job.name,
       job.state === 'paused' ? 'paused' : 'active',
       objective,
       tools,
+      JSON.stringify(logins),
       schedule && JSON.stringify(schedule),
       change.schedule ? (change.checkEvery ?? null) : job.check_every,
       Number(change.urgent ?? job.urgent),
@@ -576,6 +606,68 @@ export class Coordinator {
       this.fault ??= error
     }
     return receipt
+  }
+
+  /** The sites from `savedLogins` that a call names. */
+  private sites(names: string[]): string[] {
+    const saved = this.logins?.sites() ?? []
+    return names.map((name) => {
+      const site = siteName(name)
+      if (site && saved.includes(site)) return site
+      throw new Refusal(
+        `There is no saved login for ${name}. ${saved.length ? `The saved ones are ${saved.join(', ')}.` : 'None are saved.'} The owner can text it to you.`,
+      )
+    })
+  }
+
+  /** Saves a login the owner sent, and removes the password from what Dashes keeps and from the chat. */
+  private async saveLogin(turn: Turn, name: string, username: string, password: string) {
+    const site = siteName(name)
+    if (!this.logins || !site) throw new Refusal(`${name} is not a site a login can be saved for. Use its name, like example.com.`)
+    this.logins.save(site, username, password)
+    const messages = this.store.forget(turn.id, password, '[password]')
+    const note = `Your login for ${site} is saved. The message with your password also went through ${this.chat}.`
+    const receipt = `${note} Tell the owner that in one plain sentence, without the password.`
+    this.store.exec(
+      'INSERT OR REPLACE INTO actions(turn,call,receipt,note) VALUES (?,?,?,?)',
+      turn.id,
+      JSON.stringify({ name: 'save_login', args: { site } }),
+      receipt,
+      note,
+    )
+    if (!this.channel.remove || !messages.length) return receipt
+    try {
+      for (const message of messages) await this.channel.remove(message, AbortSignal.timeout(10_000))
+      return `${receipt} Their message was deleted from the chat.`
+    } catch {
+      return `${receipt} Dashes could not delete their message from the chat, so say that they may want to.`
+    }
+  }
+
+  /** Runs the Job again with a code that a site asked the owner for. */
+  private enterCode(turn: Turn, job: number, name: string, code: string) {
+    const [site] = this.sites([name])
+    const request = `The owner has given the code for ${site}. Run \`browse --login ${site}\` again, which fills it in, and then do what the code was needed for.`
+    const receipt = this.act(turn, { name: 'follow_up', args: { job, request, logins: [site] } })
+    this.logins!.giveCode(site, code)
+    this.store.forget(turn.id, code, '[code]')
+    return receipt
+  }
+
+  /** The logins a run gets. */
+  private grant(job: Job): LoginGrant | undefined {
+    const saved = this.logins?.sites() ?? []
+    const sites = job.logins.filter((site) => saved.includes(site))
+    if (!sites.length) return undefined
+    const { at } = this.store.one<{ at: number | null }>(
+      `SELECT max(started) AS at FROM turns WHERE id IN (
+        SELECT turn FROM asks WHERE job=?1
+        UNION SELECT turn FROM actions WHERE json_extract(call,'$.name')='control_job'
+          AND json_extract(call,'$.args.action') IN ('run_now','retry')
+          AND ?1 IN (SELECT value FROM json_each(call,'$.args.jobs')))`,
+      job.id,
+    )!
+    return { sites, askedAt: at ?? 0 }
   }
 
   private actions(turn: number) {
@@ -632,16 +724,17 @@ export class Coordinator {
         return this.repeats(id)
       }
       case 'change_job': {
-        const { job: id, name, task, tools, at: local, urgent } = call.args
+        const { job: id, name, task, tools, logins, at: local, urgent } = call.args
         const job = this.find(id)
         if (job.state === 'stopped') throw new Refusal(`Job ${id} is stopped. Set up a new one instead.`)
-        if (job.reminder && tools?.length) throw new Refusal('A reminder is only a text, so it has no tools.')
+        if (job.reminder && (tools?.length || logins?.length)) throw new Refusal('A reminder is only a text, so it has no tools.')
         const schedule = this.cadence(call.args, job.reminder ? this.minIntervalSeconds : undefined)
         const at = this.when(local)
         const change: Change = {
           ...(name !== undefined && { name }),
           ...(task !== undefined && { objective: task }),
           ...(tools && { tools }),
+          ...(logins && { logins: this.sites(logins) }),
           ...(schedule && { schedule, checkEvery: this.faster(call.args) }),
           ...(urgent !== undefined && { urgent }),
         }
@@ -664,7 +757,7 @@ export class Coordinator {
         return { receipt: note, note, job: id }
       }
       case 'follow_up': {
-        const { job: id, request, tools, at: local } = call.args
+        const { job: id, request, tools, logins = [], at: local } = call.args
         const job = this.find(id)
         if (job.reminder) throw new Refusal(`Job ${id} is a reminder. Use start_task for work.`)
         const over = job.state === 'finished' || job.state === 'failed'
@@ -675,11 +768,13 @@ export class Coordinator {
         if (!over && at !== undefined) throw new Refusal('at is only for finished one-time work. Leave it out.')
         const asked = job.asked ? `${job.asked}\n\n${request}` : request
         if (asked.length > 6000) throw new Refusal(`Job ${id} already has enough to answer. Wait for its report.`)
-        const all = JSON.stringify([...new Set([...job.tools, ...(tools ?? [])])])
+        const sites = [...new Set([...job.logins, ...this.sites(logins)])]
+        const all = JSON.stringify(withBrowser([...new Set([...job.tools, ...(tools ?? [])])], sites))
         // If it is busy, this waits until that run is done.
         db.exec(
-          "UPDATE jobs SET state='active',tools=?,asked=?,retry_at=?,failures=0,wanted=? WHERE id=?",
+          "UPDATE jobs SET state='active',tools=?,logins=?,asked=?,retry_at=?,failures=0,wanted=? WHERE id=?",
           all,
+          JSON.stringify(sites),
           asked,
           at ?? this.now(),
           Number(at === undefined),
@@ -705,18 +800,20 @@ export class Coordinator {
     }
   }
 
-  private create({ name, task, tools = [], schedule, checkEvery, urgent, reminder }: Work, due: number) {
+  private create({ name, task, tools = [], logins = [], schedule, checkEvery, urgent, reminder }: Work, due: number) {
     const db = this.store
     const { n } = db.one<{ n: number }>(
       "SELECT count(*) AS n FROM jobs WHERE state IN ('active','paused')",
     )!
     if (n >= this.maxJobs)
       throw new Refusal(`There are already ${n} open Jobs, which is the limit. One has to be stopped first.`)
+    const sites = this.sites(logins)
     const { lastInsertRowid } = db.exec(
-      "INSERT INTO jobs(name,objective,tools,state,schedule,check_every,urgent,reminder,due,wanted) VALUES (?,?,?,'active',?,?,?,?,?,?)",
+      "INSERT INTO jobs(name,objective,tools,logins,state,schedule,check_every,urgent,reminder,due,wanted) VALUES (?,?,?,?,'active',?,?,?,?,?,?)",
       name,
       task,
-      JSON.stringify(tools),
+      JSON.stringify(withBrowser(tools, sites)),
+      JSON.stringify(sites),
       schedule ? JSON.stringify(schedule) : null,
       checkEvery ?? null,
       Number(!!urgent),
@@ -1114,6 +1211,7 @@ export class Coordinator {
   private nextWorkers() {
     return this.store
       .rows<Turn>("SELECT * FROM turns WHERE kind='worker' AND status='queued' ORDER BY id")
+      .filter((turn) => !this.stillAsking(turn.job!))
       .map((turn) => ({ ...turn, wanted: this.ownerWaits(turn.job!, turn.body) || !this.lastSuccess(turn.job!) }))
       .sort((a, b) => Number(b.wanted) - Number(a.wanted) || a.id - b.id)
   }
@@ -1149,6 +1247,17 @@ export class Coordinator {
     }
   }
 
+  /**
+   * Whether the owner's message about a Job is still being handled. It may hold a password that is not
+   * saved and taken out yet, and the worker is shown the message.
+   */
+  private stillAsking(job: number) {
+    return (
+      !!this.logins &&
+      !!this.store.one("SELECT 1 FROM asks JOIN turns ON turns.id=asks.turn WHERE asks.job=? AND status='running'", job)
+    )
+  }
+
   private claim(turn: Turn): TurnInput {
     const db = this.store
     if (turn.input) {
@@ -1161,6 +1270,8 @@ export class Coordinator {
       input.jobId = String(turn.job)
       const job = db.job(turn.job!)!
       input.tools = job.tools
+      const logins = this.grant(job)
+      if (logins) input.logins = logins
       input.lead = this.leads(job)
       input.title = `${nameOf(job)} #${job.id}`
       if (!turn.body) db.exec('UPDATE turns SET found=? WHERE id=?', job.found, turn.id)
@@ -1215,6 +1326,7 @@ export class Coordinator {
           : undefined,
         handoff: job.handoff,
         tools: job.tools,
+        logins: this.grant(job)?.sites,
         now,
         timezone,
       })
@@ -1247,6 +1359,7 @@ export class Coordinator {
         totals: this.totals(job.id),
         tools: job.tools,
         lastTold: lastTold && clip(lastTold, 1000),
+        savedLogins: this.logins?.sites(),
         report: this.report(turn.report!, output),
       })
     }
@@ -1275,6 +1388,7 @@ export class Coordinator {
       earlierSummary,
       ...(continues ? { sentWithoutYou: this.sentWithoutYou(turn) } : { recentMessages }),
       jobs,
+      savedLogins: this.logins?.sites(),
       replyingTo: replied && {
         message: replied.body,
         job: replied.job ?? undefined,
@@ -1350,6 +1464,7 @@ export class Coordinator {
       urgent: job.urgent ? true : undefined,
       reminder: job.reminder ? true : undefined,
       tools: job.tools.length ? job.tools : undefined,
+      logins: job.logins.length ? job.logins : undefined,
     }
     const same = shown[job.id] === JSON.stringify(details)
     shown[job.id] = JSON.stringify(details)
@@ -1411,7 +1526,13 @@ export class Coordinator {
       }
       if (turn.kind !== 'owner')
         throw new Refusal('Only the owner can ask for that. Tell them what you found and let them decide.')
-      return this.act(turn, call)
+      if (call.name === 'save_login') {
+        const { site, username, password } = call.args
+        ;(made.secrets ??= []).push(password)
+        return this.saveLogin(turn, site, username, password)
+      }
+      if (call.name === 'enter_code') return this.enterCode(turn, call.args.job, call.args.site, call.args.code)
+      return this.act(turn, conceal(call, made.secrets))
     }
     try {
       let result: TurnResult | undefined
@@ -1430,6 +1551,7 @@ export class Coordinator {
       }
       open = false
       if (result) {
+        result.text = conceal(result.text, made.secrets)
         const text = result.text.trim()
         const reject = (reason: string) => (failure = { status: 'failed', reason })
         if (worker) {
