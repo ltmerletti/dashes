@@ -199,6 +199,9 @@ function conceal<T>(value: T, secrets: string[] = []): T {
   return value
 }
 
+/** How often the main agent may make the very same call in a row. */
+const MAX_SAME = 3
+
 const LOST = 'One of my messages may not have reached you. Want me to send it again?'
 
 function classify(error: unknown): Failure {
@@ -1612,8 +1615,18 @@ export class Coordinator {
     if (worker) this.running.set(turn.job!, controller)
     const made: Made = {}
     let open = true
+    let same = { call: '', times: 0 }
     const onTool: ToolHandler = async (name, args) => {
       if (!open || signal.aborted) throw new Refusal('This turn is over, so nothing was done.')
+      if (!worker) {
+        // A small model once called stay_quiet over a hundred times, and the chat stood still for as long.
+        const call = JSON.stringify([name, args])
+        same = { call, times: call === same.call ? same.times + 1 : 1 }
+        if (same.times > MAX_SAME) {
+          controller.abort(new Error('It kept making the same call'))
+          throw new Refusal('This turn is over, so nothing was done.')
+        }
+      }
       if (worker) {
         const report = parseReport(name, args)
         this.checkFiles(turn, report)
@@ -1645,7 +1658,7 @@ export class Coordinator {
         if (turn.kind !== 'review' || !(made.again || !this.awaited(turn)))
           throw new Refusal('The owner is waiting for an answer. Reply in plain text.')
         made.quiet = true
-        return 'OK, nothing will be sent.'
+        return 'OK, nothing will be sent. You are done, so end your turn now.'
       }
       if (call.name === 'send_back') {
         if (turn.kind !== 'review') throw new Refusal('Use change_job or follow_up instead.')
@@ -1680,6 +1693,11 @@ export class Coordinator {
         // When picking up an earlier run, failing to reach it says nothing about how that run ended.
         if (turn.input && failure.status === 'failed' && failure.code !== 'run_failed')
           failure.status = 'uncertain'
+        if (same.times > MAX_SAME) {
+          // It had already said that there is nothing to send.
+          if (made.quiet) result = { threadId: failure.threadId ?? '', runId: failure.runId ?? '', text: '', cost: failure.cost, listPrice: failure.listPrice }
+          failure = made.quiet ? undefined : { ...failure, status: 'failed', reason: 'it got stuck' }
+        }
       }
       open = false
       if (result) {
@@ -1704,7 +1722,11 @@ export class Coordinator {
       // Cut off by our own shutdown. Left as running, it is picked up by the next start.
       if (failure && this.closed) return
       // The Job may have changed while its files were being saved, so commit checks the revision again.
-      this.transact(() => this.commit(turn, result, made, failure))
+      this.transact(() => {
+        this.commit(turn, result, made, failure)
+        // With all those calls in view, it would do it again.
+        if (same.times > MAX_SAME) this.forgetThread()
+      })
     } finally {
       if (worker) this.running.delete(turn.job!)
     }
