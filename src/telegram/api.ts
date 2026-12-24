@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { Picture } from '../picture.js'
+import { connectFetch, NOT_CONNECTED } from './request.js'
 import { redactToken, TelegramApiError, TelegramError, TelegramSendError } from './errors.js'
 
 export const DEFAULT_TELEGRAM_API_BASE_URL = 'https://api.telegram.org'
@@ -140,6 +141,7 @@ function parseRetryAfterHeader(response: Response): number | undefined {
 }
 
 const NO_CONNECTION = new Set([
+  NOT_CONNECTED,
   'ENOTFOUND',
   'EAI_AGAIN',
   'ECONNREFUSED',
@@ -150,7 +152,7 @@ const NO_CONNECTION = new Set([
   'UND_ERR_CONNECT_TIMEOUT',
 ])
 
-/** True if the request cannot have reached the server. Fetch puts the network error in `cause`. */
+/** True if the request cannot have reached the server. */
 function neverConnected(error: unknown): boolean {
   const { code, cause, errors } = (error ?? {}) as { code?: string; cause?: unknown; errors?: unknown[] }
   if (code !== undefined && NO_CONNECTION.has(code)) return true
@@ -196,7 +198,7 @@ export class BotApiClient {
     this.token = options.token
     const rawBase = options.apiBaseUrl ?? DEFAULT_TELEGRAM_API_BASE_URL
     this.baseUrl = rawBase.replace(/\/+$/, '')
-    this.fetchImpl = options.fetch ?? globalThis.fetch
+    this.fetchImpl = options.fetch ?? connectFetch
   }
 
   private methodUrl(method: string): string {
