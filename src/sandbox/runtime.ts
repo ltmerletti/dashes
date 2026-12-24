@@ -151,7 +151,8 @@ export class SandboxRuntime implements AgentRuntime {
   private workspaceFor(tools?: TurnInput['tools'], connections?: string[]) {
     const { browserWorkspace, closedWorkspace, workspace } = this.options
     if (tools?.includes('browser')) return browserWorkspace
-    return connections?.length && closedWorkspace ? closedWorkspace : workspace
+    // Also once the connection is gone, because the files of the Job still hold what it read.
+    return connections && closedWorkspace ? closedWorkspace : workspace
   }
 
   private connect(run: WorkspaceRun, names?: string[]) {
