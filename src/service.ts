@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { startBackups } from './backup.js'
 import type { Channel } from './contracts.js'
 import type { Settings } from './config.js'
 import { Coordinator, type CoordinatorOptions } from './coordinator.js'
@@ -124,6 +125,8 @@ export function createService(
       await workspace.sweep()
       await runtime.start()
       await t3.settleWorkers([...slots, ...config.helperProjects].map(({ projectId }) => projectId), signal)
+      const backups =
+        options.channelName === 'telegram' ? startBackups(home, (text) => app.notice(text)) : undefined
       try {
         const clock = setInterval(() => {
           try {
@@ -141,6 +144,7 @@ export function createService(
         }
         if (stopped.signal.aborted) throw stopped.signal.reason
       } finally {
+        backups?.stop()
         await app.stop(new T3Detach())
         await runtime.stop()
       }

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import { existsSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { stdin, stdout } from 'node:process'
 import { createInterface } from 'node:readline/promises'
 import { Writable } from 'node:stream'
 import { ZodError, z } from 'zod'
+import { backup, restore } from './backup.js'
 import { pairing, privateDir, readPrivate, replacePrivate, savePrivate, settings } from './config.js'
 import { demo } from './demo.js'
 import { createService, t3Runtime } from './service.js'
@@ -26,6 +27,8 @@ const help = `Dashes · one assistant you can text
   run        Start the service on Telegram
   login      Sign in to T3 again
   inspect    Show recent turns and messages
+  backup     Save state to the backups folder, or a chosen folder
+  restore    Put a backup back, with Dashes stopped
   demo       Watch a scripted example, offline
 
 State lives in ~/.local/state/dashes. Set DASHES_HOME to use another folder.`
@@ -202,10 +205,14 @@ async function serve(home: string, command: 'chat' | 'run', signal: AbortSignal)
 async function main([command, ...rest]: string[]) {
   process.umask(0o077)
   if (!command || command === '--help' || command === 'help') return console.log(help)
-  if (rest.length || !['setup', 'check', 'chat', 'pair', 'run', 'login', 'inspect', 'demo'].includes(command))
+  const commands = ['setup', 'check', 'chat', 'pair', 'run', 'login', 'inspect', 'backup', 'restore', 'demo']
+  const extra = command === 'backup' || command === 'restore' ? 1 : 0
+  if (rest.length > extra || (command === 'restore' && !rest.length) || !commands.includes(command))
     throw new Usage(help)
   if (command === 'demo') return demo()
   const home = privateDir()
+  if (command === 'backup')
+    return console.log((await backup(home, { folder: rest[0] && resolve(rest[0]) })).message)
   if (command === 'inspect') return inspect(home)
   if (['check', 'chat', 'run', 'login'].includes(command) && !existsSync(join(home, 'config.json')))
     throw new Usage('Run `dashes setup` first.')
@@ -241,6 +248,7 @@ async function main([command, ...rest]: string[]) {
       store.close()
       return console.log('Paired. Telegram can read bot chats, so keep anything sensitive out of them.')
     }
+    if (command === 'restore') return console.log((await restore(home, rest[0])).message)
     if (command === 'chat' || command === 'run') return await serve(home, command, shutdown.signal)
     const config = settings.parse(JSON.parse(readPrivate(home, 'config.json')))
     if (command === 'login') return void (await login(home, config.t3.endpoint, shutdown.signal))
