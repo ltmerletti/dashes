@@ -68,6 +68,8 @@ export interface Delivery {
   picture: number | null
 }
 export const NEVER = Number.MAX_SAFE_INTEGER
+/** How much of an old message a search shows. */
+const EXCERPT = 800
 
 /** Append only. Each entry runs once, and `user_version` counts the ones applied. */
 const migrations = [
@@ -298,20 +300,29 @@ export class Store {
     )
     return row && { type: row.type, data: Buffer.from(row.data).toString('base64'), ...(row.name && { name: row.name }) }
   }
-  /** Messages both ways that have any of the words, the ones with the most and rarest first. `except` is left out. */
+  /** Messages both ways that have any of the words, the ones with the most and rarest first. A long one is cut to the part around its rarest word. */
   searchChat(words: string[], except: number) {
     const chat = `(SELECT 'owner' AS who,body,started AS at,NULL AS job FROM turns WHERE kind='owner' AND started IS NOT NULL AND id!=${Number(except)}
       UNION ALL SELECT 'you',body,at,job FROM outbox WHERE status='sent')`
     const wanted = [...new Set(words.map((word) => word.toLowerCase()))]
-    const found = wanted.map((word) => ({
-      word,
-      n: this.one<{ n: number }>(`SELECT count(*) AS n FROM ${chat} WHERE instr(lower(body),?)`, word)!.n,
-    }))
+    const found = wanted
+      .map((word) => ({
+        word,
+        n: this.one<{ n: number }>(`SELECT count(*) AS n FROM ${chat} WHERE instr(lower(body),?)`, word)!.n,
+      }))
+      .sort((a, b) => a.n - b.n)
     const score = found.map(() => '(instr(lower(body),?)>0)*?').join('+')
-    return this.rows<{ who: string; body: string; at: number; job: number | null }>(
+    const messages = this.rows<{ who: string; body: string; at: number; job: number | null }>(
       `SELECT who,body,at,job FROM (SELECT *,${score} AS score FROM ${chat}) WHERE score>0 ORDER BY score DESC,at DESC LIMIT 12`,
       ...found.flatMap(({ word, n }) => [word, 1 / Math.max(n, 1)]),
     )
+    return messages.map(({ body, ...message }) => {
+      const lower = body.toLowerCase()
+      const { word } = found.find(({ word }) => lower.includes(word)) ?? { word: '' }
+      const from = body.length > EXCERPT ? Math.max(0, lower.indexOf(word) - EXCERPT / 2) : 0
+      const text = body.slice(from, from + EXCERPT)
+      return { ...message, text: `${from ? '…' : ''}${text}${from + EXCERPT < body.length ? '…' : ''}` }
+    })
   }
   /**
    * T3 recognises a repeated request only within one sign-in. After a new one, unfinished chat turns

@@ -70,7 +70,11 @@ The commands are there for when you want an answer without waiting for the agent
 
 Two tasks run at once and the rest wait in a queue. What you ask for goes before scheduled runs, and there is a third place for it when both are taken. A repeating job starts an agent every five minutes at most, and a quick check can run every minute. Results that come in during quiet hours, midnight to 8 AM unless you chose others, are sent when they end.
 
-You can send photos over Telegram, and jobs can send photos back, such as a picture of a listing. Dashes can't read voice messages, videos or other files yet, and says so if you send one.
+You can send photos over Telegram, and jobs can send back photos and files up to 10 MB, such as a picture of a listing or a PDF you asked for. Dashes can't read voice messages, videos or other files yet, and says so if you send one.
+
+A reminder can repeat until you answer: "remind me to take the bread out at 10, and again every 5 minutes until I reply". Anything you text counts as an answer.
+
+After 40 turns the main agent writes itself a short summary and starts a new T3 thread with that, the last 8 messages and the list of jobs. It can still search everything you two have texted, which Dashes keeps in its own database.
 
 Quiet hours, the model, the time limit and the spending and request limits are set in `~/.local/state/dashes/config.json`.
 
