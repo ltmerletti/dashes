@@ -50,7 +50,7 @@ These are for looking after it on the server:
 | `health` | Check that Dashes, Docker, T3 and disk space are fine |
 | `update` | Get the newest version and restart. If it doesn't build, the old one stays. |
 | `service status`, `service remove` | See or remove the background service |
-| `backup [FOLDER]` | Save the database, settings, pairing and job files. Sign-ins and tokens are left out. |
+| `backup [FOLDER]` | Save the database, settings, pairing and job files. Passwords and tokens are left out, but job files can hold the session of a site a job signed in to, so keep backups private. |
 | `restore BACKUP` | Put a backup back while Dashes is stopped. What it replaces is moved to a dated folder. |
 
 Dashes also makes a backup every day in `~/.local/state/dashes/backups` and keeps the last 7 days and 4 weeks.
@@ -98,7 +98,7 @@ The main agent gives each worker one goal and the tools for it. Every worker has
 
 If you want something watched or done regularly, it becomes a repeating job. Dashes keeps the schedule itself and starts a new worker each time the job is due, with the files and notes from the last run. No agent runs in between. That worker is in charge of the job. It decides what's worth telling the main agent, and when there is a lot to go through it splits the work between helpers, three at a time, and later ones get what earlier ones learned. If the server was off, the job runs once when Dashes is back.
 
-When a script can tell whether something is new, the worker leaves one behind as a quick check. "Let me know when they add a new model" becomes a small script that compares the list with a saved one. Dashes runs it on the job's schedule in the job's container, without a model, and starts an agent only when it prints something. After three failures in a row an agent comes to repair it, and an agent still does the whole job once a day. `/status` shows how often it has checked.
+When a script can see whether something is new, the worker can leave one behind as a quick check. "Let me know when they add a new model" becomes a small script that compares the list with a saved one. Dashes runs it on the job's schedule in the job's container, without a model, and starts an agent when it prints something. The script only notices what's new, and an agent still judges it. A new check first has to come through three full agent runs without missing anything, and an agent still does the whole job once a day. If it misses something it has to be fixed or removed, and after three failures in a row an agent comes to repair it. `/status` shows how often it has checked.
 
 You can ask what a job has got through and what it has cost.
 

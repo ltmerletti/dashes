@@ -154,6 +154,8 @@ const migrations = [
   CREATE INDEX spent ON turns(finished) WHERE cost IS NOT NULL;`,
   `ALTER TABLE jobs ADD COLUMN logins TEXT NOT NULL DEFAULT '[]';
   ALTER TABLE turns ADD COLUMN message TEXT;`,
+
+  `ALTER TABLE checks ADD COLUMN trial INTEGER NOT NULL DEFAULT 3;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */
