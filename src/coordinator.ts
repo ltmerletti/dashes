@@ -12,6 +12,8 @@ import {
   type TurnResult,
   type WorkerTool,
 } from './contracts.js'
+import type { Connections } from './connections/index.js'
+import { findServers } from './connections/registry.js'
 import { siteName, type Logins } from './logins.js'
 import type { Picture } from './picture.js'
 import {
@@ -76,6 +78,8 @@ export interface CoordinatorOptions {
   channelName?: string
   /** The logins the owner saved. */
   logins?: Logins
+  /** The accounts and apps they connected. */
+  connections?: Pick<Connections, 'list'>
 }
 
 interface Failure {
@@ -111,6 +115,7 @@ interface Change {
   checkEvery?: number | null
   urgent?: boolean
   tools?: WorkerTool[]
+  connections?: string[]
   logins?: string[]
 }
 /** What a new Job consists of. */
@@ -118,6 +123,7 @@ interface Work {
   name: string
   task: string
   tools?: WorkerTool[]
+  connections?: string[]
   logins?: string[]
   schedule?: Schedule
   checkEvery?: number | null
@@ -246,6 +252,7 @@ export class Coordinator {
   private limits: SpendingLimits
   private readonly saveLimits: (limits: SpendingLimits) => void
   private readonly logins: Logins | undefined
+  private readonly connections: Pick<Connections, 'list'> | undefined
   private readonly chat: string
 
   constructor(
@@ -268,6 +275,7 @@ export class Coordinator {
     this.limits = options.spendingLimits ?? { perDay: null, perJob: null }
     this.saveLimits = options.saveSpendingLimits ?? (() => undefined)
     this.logins = options.logins
+    this.connections = options.connections
     this.chat = options.channelName === 'telegram' ? 'Telegram and T3' : 'T3'
     this.offsetKey = options.channelName ? `offset:${options.channelName}` : 'offset'
     this.checks = new Checks(store, this.now, this.timezone, this.minIntervalSeconds, options.checkTrialRuns)
@@ -548,11 +556,13 @@ export class Coordinator {
     const open = job.state === 'active' || job.state === 'paused'
     const objective = change.objective ?? job.objective
     const logins = change.logins ?? job.logins
+    const connections = JSON.stringify(change.connections ?? job.connections)
     const tools = JSON.stringify(withBrowser(change.tools ?? job.tools, logins))
     const rewritten =
       open &&
       (objective !== job.objective ||
         tools !== JSON.stringify(job.tools) ||
+        connections !== JSON.stringify(job.connections) ||
         JSON.stringify(logins) !== JSON.stringify(job.logins))
     // The new instructions or tools replace a run that was due or in progress, so that run is owed again.
     const owed = rewritten && (job.retry_at !== null || this.liveRun(job.id) !== undefined)
@@ -563,12 +573,13 @@ export class Coordinator {
       due = owed ? this.firstRun(change.schedule, job.reminder) : nextRun(change.schedule, now, now, this.timezone)
     else if (owed) due = now
     db.exec(
-      `UPDATE jobs SET name=?,state=?,objective=?,tools=?,logins=?,schedule=?,check_every=?,urgent=?,due=?,
+      `UPDATE jobs SET name=?,state=?,objective=?,tools=?,connections=?,logins=?,schedule=?,check_every=?,urgent=?,due=?,
       failures=0,retry_at=NULL WHERE id=?`,
       change.name ?? job.name,
       job.state === 'paused' ? 'paused' : 'active',
       objective,
       tools,
+      connections,
       JSON.stringify(logins),
       schedule && JSON.stringify(schedule),
       change.schedule ? (change.checkEvery ?? null) : job.check_every,
@@ -624,6 +635,34 @@ export class Coordinator {
         `There is no saved login for ${name}. ${saved.length ? `The saved ones are ${saved.join(', ')}.` : 'None are saved.'} The owner can text it to you.`,
       )
     })
+  }
+
+  /** The ones from `connections` that a call names. */
+  private connected(names: string[]): string[] {
+    const all = Object.keys(this.connections?.list() ?? {})
+    const missing = names.find((name) => !all.includes(name))
+    if (missing)
+      throw new Refusal(
+        `There is no connection called ${missing}. ${all.length ? `There are ${all.join(', ')}.` : 'There are none yet.'} find_connection looks for one the owner can add.`,
+      )
+    return [...new Set(names)]
+  }
+
+  /** The connections a run gets. One the owner has removed is left out. */
+  private connectionsOf(job: Job): string[] {
+    const all = Object.keys(this.connections?.list() ?? {})
+    return job.connections.filter((name) => all.includes(name))
+  }
+
+  private async findConnection(words: string[]): Promise<string> {
+    const { checked, notChecked } = await findServers(words, AbortSignal.timeout(20_000)).catch(() => {
+      throw new Refusal('The list of connections could not be searched. Say so, and that they can ask again later.')
+    })
+    if (checked)
+      return `${JSON.stringify(checked)}\nThese are run by the company itself and come checked with Dashes. Tell the owner which one fits and that it takes one command on the server, where Dashes runs. It opens the sign-in page of the company. Dashes can then only read there, and neither you nor a worker gets a password. Once it is connected they can just ask again.`
+    if (notChecked?.length)
+      return `${JSON.stringify(notChecked)}\nNobody has checked these. runBy is the domain the publisher proved to own. Offer one only if that domain belongs to the company the owner means, and say that it is not on the checked list. If none does, say that there is no official connection.`
+    return 'There is no official connection for this. Say so.'
   }
 
   /** Saves a login the owner sent, and removes the password from what Dashes keeps and from the chat. */
@@ -731,16 +770,17 @@ export class Coordinator {
         return this.repeats(id)
       }
       case 'change_job': {
-        const { job: id, name, task, tools, logins, at: local, urgent } = call.args
+        const { job: id, name, task, tools, connections, logins, at: local, urgent } = call.args
         const job = this.find(id)
         if (job.state === 'stopped') throw new Refusal(`Job ${id} is stopped. Set up a new one instead.`)
-        if (job.reminder && (tools?.length || logins?.length)) throw new Refusal('A reminder is only a text, so it has no tools.')
+        if (job.reminder && (tools?.length || connections?.length || logins?.length)) throw new Refusal('A reminder is only a text, so it has no tools.')
         const schedule = this.cadence(call.args, job.reminder ? this.minIntervalSeconds : undefined)
         const at = this.when(local)
         const change: Change = {
           ...(name !== undefined && { name }),
           ...(task !== undefined && { objective: task }),
           ...(tools && { tools }),
+          ...(connections && { connections: this.connected(connections) }),
           ...(logins && { logins: this.sites(logins) }),
           ...(schedule && { schedule, checkEvery: this.faster(call.args) }),
           ...(urgent !== undefined && { urgent }),
@@ -764,7 +804,7 @@ export class Coordinator {
         return { receipt: note, note, job: id }
       }
       case 'follow_up': {
-        const { job: id, request, tools, logins = [], at: local } = call.args
+        const { job: id, request, tools, connections = [], logins = [], at: local } = call.args
         const job = this.find(id)
         if (job.reminder) throw new Refusal(`Job ${id} is a reminder. Use start_task for work.`)
         const over = job.state === 'finished' || job.state === 'failed'
@@ -779,8 +819,9 @@ export class Coordinator {
         const all = JSON.stringify(withBrowser([...new Set([...job.tools, ...(tools ?? [])])], sites))
         // If it is busy, this waits until that run is done.
         db.exec(
-          "UPDATE jobs SET state='active',tools=?,logins=?,asked=?,retry_at=?,failures=0,wanted=? WHERE id=?",
+          "UPDATE jobs SET state='active',tools=?,connections=?,logins=?,asked=?,retry_at=?,failures=0,wanted=? WHERE id=?",
           all,
+          JSON.stringify([...new Set([...job.connections, ...this.connected(connections)])]),
           JSON.stringify(sites),
           asked,
           at ?? this.now(),
@@ -807,7 +848,7 @@ export class Coordinator {
     }
   }
 
-  private create({ name, task, tools = [], logins = [], schedule, checkEvery, urgent, reminder, again }: Work, due: number) {
+  private create({ name, task, tools = [], connections = [], logins = [], schedule, checkEvery, urgent, reminder, again }: Work, due: number) {
     const db = this.store
     const { n } = db.one<{ n: number }>(
       "SELECT count(*) AS n FROM jobs WHERE state IN ('active','paused')",
@@ -816,10 +857,11 @@ export class Coordinator {
       throw new Refusal(`There are already ${n} open Jobs, which is the limit. One has to be stopped first.`)
     const sites = this.sites(logins)
     const { lastInsertRowid } = db.exec(
-      "INSERT INTO jobs(name,objective,tools,logins,state,schedule,check_every,urgent,reminder,again,due,wanted) VALUES (?,?,?,?,'active',?,?,?,?,?,?,?)",
+      "INSERT INTO jobs(name,objective,tools,connections,logins,state,schedule,check_every,urgent,reminder,again,due,wanted) VALUES (?,?,?,?,?,'active',?,?,?,?,?,?,?)",
       name,
       task,
       JSON.stringify(withBrowser(tools, sites)),
+      JSON.stringify(this.connected(connections)),
       JSON.stringify(sites),
       schedule ? JSON.stringify(schedule) : null,
       checkEvery ?? null,
@@ -1267,8 +1309,9 @@ export class Coordinator {
     try {
       let error: string | undefined
       try {
-        const { tools } = this.store.job(id)!
-        const { exitCode, stdout, stderr, settle } = await this.runtime.check({ jobId: String(id), tools, command }, signal)
+        const job = this.store.job(id)!
+        const connections = this.connectionsOf(job)
+        const { exitCode, stdout, stderr, settle } = await this.runtime.check({ jobId: String(id), tools: job.tools, connections, command }, signal)
         const output = stdout.trim()
         const accepted = exitCode === 0 && !signal.aborted
         if (accepted && output) this.transact(() => this.checks.found(this.store.job(id)!, output))
@@ -1312,6 +1355,8 @@ export class Coordinator {
       input.tools = job.tools
       const logins = this.grant(job)
       if (logins) input.logins = logins
+      const connections = this.connectionsOf(job)
+      if (connections.length) input.connections = connections
       input.lead = this.leads(job)
       input.title = `${nameOf(job)} #${job.id}`
       if (!turn.body) db.exec('UPDATE turns SET found=? WHERE id=?', job.found, turn.id)
@@ -1366,6 +1411,7 @@ export class Coordinator {
           : undefined,
         handoff: job.handoff,
         tools: job.tools,
+        connections: this.connectionsOf(job),
         logins: this.grant(job)?.sites,
         now,
         timezone,
@@ -1428,6 +1474,7 @@ export class Coordinator {
       earlierSummary,
       ...(continues ? { sentWithoutYou: this.sentWithoutYou(turn) } : { recentMessages }),
       jobs,
+      connections: this.connections?.list(),
       savedLogins: this.logins?.sites(),
       replyingTo: replied && {
         message: replied.body,
@@ -1507,6 +1554,7 @@ export class Coordinator {
         ? `sent again ${describeSchedule({ every: job.again.every })} until they write something, at most ${job.again.times} times`
         : undefined,
       tools: job.tools.length ? job.tools : undefined,
+      connections: job.connections.length ? job.connections : undefined,
       logins: job.logins.length ? job.logins : undefined,
     }
     const same = shown[job.id] === JSON.stringify(details)
@@ -1547,6 +1595,7 @@ export class Coordinator {
         const reports = this.reports(this.find(call.args.job).id, 3)
         return reports.length ? JSON.stringify(reports) : `Job ${call.args.job} has no reports yet.`
       }
+      if (call.name === 'find_connection') return this.findConnection(call.args.words)
       if (call.name === 'search_chat') {
         const found = this.store.searchChat(call.args.words, turn.id).map(({ who, text, at, job }) => ({
           who,

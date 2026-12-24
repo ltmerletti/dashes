@@ -21,6 +21,8 @@ export interface Job {
   tools: WorkerTool[]
   /** Sites where it may use the login of the owner. */
   logins: string[]
+  /** The owner's connections its workers may use, by name. */
+  connections: string[]
   /** What a review said to fix in the next run. */
   fix: string | null
   /** The latest things reviews said to fix, for every later run. */
@@ -168,6 +170,8 @@ const migrations = [
   ALTER TABLE jobs ADD COLUMN again TEXT;
   ALTER TABLE jobs ADD COLUMN again_at INTEGER;
   ALTER TABLE jobs ADD COLUMN again_left INTEGER NOT NULL DEFAULT 0;`,
+
+  `ALTER TABLE jobs ADD COLUMN connections TEXT NOT NULL DEFAULT '[]';`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */
@@ -229,6 +233,7 @@ export class Store {
       schedule: job.schedule && JSON.parse(String(job.schedule)),
       tools: JSON.parse(String(job.tools)),
       logins: JSON.parse(String(job.logins)),
+      connections: JSON.parse(String(job.connections)),
       corrections: JSON.parse(String(job.corrections)),
       again: job.again && JSON.parse(String(job.again)),
     }))

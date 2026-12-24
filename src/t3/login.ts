@@ -1,11 +1,11 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { createServer, type Server, type ServerResponse } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { createHash, randomBytes } from 'node:crypto'
 import { z } from 'zod'
 import { endpoint as endpointSchema } from './config.js'
-import { abortable } from './mcp.js'
+import { abortable } from '../mcp.js'
+import { listen, OAuthHttp, readAddress, SignInError as T3LoginError, type Callback } from '../oauth.js'
 
-const CALLBACK_PATH = '/callback'
+export { SignInError as T3LoginError, type SignInErrorCode as T3LoginErrorCode } from '../oauth.js'
+
 /** What T3 grants with Full access. T3 0.1.17 ignores the request and lets the approver choose. */
 const FULL_ACCESS_SCOPES = [
   'orchestration:read',
@@ -13,44 +13,6 @@ const FULL_ACCESS_SCOPES = [
   'settings:write',
   'source-control:write',
 ]
-/** OAuth error codes that are safe to repeat. Any other text could carry a secret back to us. */
-const OAUTH_ERRORS = [
-  'access_denied',
-  'invalid_client',
-  'invalid_client_metadata',
-  'invalid_grant',
-  'invalid_redirect_uri',
-  'invalid_request',
-  'invalid_scope',
-  'invalid_target',
-  'server_error',
-  'temporarily_unavailable',
-  'unauthorized_client',
-  'unsupported_grant_type',
-  'unsupported_response_type',
-]
-
-export type T3LoginErrorCode =
-  | 'invalid_endpoint'
-  | 'unavailable'
-  | 'unsupported'
-  | 'denied'
-  | 'rejected'
-  | 'state_mismatch'
-  | 'timeout'
-  | 'aborted'
-
-/** Never holds the token, code or verifier, including in `cause`. */
-export class T3LoginError extends Error {
-  readonly code: T3LoginErrorCode
-
-  constructor(code: T3LoginErrorCode, message: string) {
-    super(message)
-    this.name = 'T3LoginError'
-    this.code = code
-  }
-}
-
 /**
  * - `limited`: supervised, auto-accept edits or auto. T3's reply does not say which.
  *   `T3Runtime.probe()` reports the exact limit.
@@ -113,14 +75,14 @@ export async function loginToT3(options: T3LoginOptions): Promise<T3Login> {
   const timeout = AbortSignal.timeout(options.timeoutMs ?? 5 * 60_000)
   const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
   const { href: resource, origin } = new URL(options.endpoint)
-  const http = new OAuthHttp(signal, options.requestTimeoutMs ?? 30_000)
+  const http = new OAuthHttp('T3', signal, options.requestTimeoutMs ?? 30_000)
   let callback: Callback | undefined
   try {
     signal.throwIfAborted()
     const server = await discover(http, resource, origin)
     const state = randomBytes(32).toString('base64url')
     const verifier = randomBytes(32).toString('base64url')
-    callback = await listen(state, server)
+    callback = await listen('T3', state, server)
 
     const { client_id: clientId } = await http.json(registration, server.registration_endpoint, {
       body: JSON.stringify({
@@ -148,7 +110,7 @@ export async function loginToT3(options: T3LoginOptions): Promise<T3Login> {
     const { code } = callback
     // `onUrl` may outlast the approval, for example while it holds a prompt open.
     const shown = Promise.resolve(options.onUrl(url.toString())).then((address) =>
-      address ? readAddress(address, state, server) : code,
+      address ? readAddress('T3', address, state, server) : code,
     )
     const authorizationCode = await abortable(Promise.race([code, shown]), signal)
 
@@ -202,138 +164,4 @@ async function discover(http: OAuthHttp, resource: string, origin: string): Prom
     throw new T3LoginError('unsupported', 'T3 does not support PKCE with S256')
   }
   return server
-}
-
-/** Failures name the path only, never what was sent or received. */
-class OAuthHttp {
-  readonly #signal: AbortSignal
-  readonly #timeoutMs: number
-
-  constructor(signal: AbortSignal, timeoutMs: number) {
-    this.#signal = signal
-    this.#timeoutMs = timeoutMs
-  }
-
-  async json<T>(schema: z.ZodType<T>, address: string, post?: { body: string; type: string }): Promise<T> {
-    const { pathname } = new URL(address)
-    let status: number
-    let text: string
-    try {
-      const response = await fetch(address, {
-        // A redirect could carry the code and verifier to another host.
-        redirect: 'error',
-        headers: { accept: 'application/json', ...(post && { 'content-type': post.type }) },
-        ...(post && { method: 'POST', body: post.body }),
-        signal: AbortSignal.any([this.#signal, AbortSignal.timeout(this.#timeoutMs)]),
-      })
-      status = response.status
-      text = await response.text()
-    } catch {
-      throw new T3LoginError('unavailable', `T3 did not answer ${pathname}`)
-    }
-    const body = parseJson(text)
-    if (status < 200 || status > 299) {
-      const reason = z.object({ error: z.enum(OAUTH_ERRORS) }).safeParse(body)
-      const detail = reason.success ? `: ${reason.data.error}` : ''
-      throw new T3LoginError('rejected', `T3 answered ${pathname} with HTTP ${status}${detail}`)
-    }
-    const parsed = schema.safeParse(body)
-    if (!parsed.success) {
-      throw new T3LoginError('unsupported', `T3 sent an unexpected answer to ${pathname}`)
-    }
-    return parsed.data
-  }
-}
-
-function parseJson(text: string): unknown {
-  try {
-    return JSON.parse(text)
-  } catch {
-    return undefined
-  }
-}
-
-interface Callback {
-  redirectUri: string
-  code: Promise<string>
-  close: () => void
-}
-
-/** Takes the first redirect to a random loopback port. */
-async function listen(state: string, server: ServerMetadata): Promise<Callback> {
-  const { promise: code, resolve, reject } = Promise.withResolvers<string>()
-  // It can reject before the caller starts waiting.
-  code.catch(() => undefined)
-
-  const http = createServer((request, response) => {
-    const url = URL.parse(request.url ?? '', 'http://127.0.0.1')
-    if (request.method !== 'GET' || url?.pathname !== CALLBACK_PATH) return page(response, 404, 'Not found.')
-    const result = readCallback(url.searchParams, state, server)
-    // The listener closes once this settles, so let the browser have its page first.
-    response.once('close', () => (typeof result === 'string' ? resolve(result) : reject(result)))
-    if (typeof result === 'string') page(response, 200, 'Signed in. You can close this page.')
-    else page(response, 400, 'The sign-in did not complete. Return to Dashes for the reason.')
-  })
-  await new Promise<void>((ready, failed) => {
-    http.once('error', () =>
-      failed(new T3LoginError('unavailable', 'Could not open a local port for the sign-in')),
-    )
-    http.listen(0, '127.0.0.1', ready)
-  })
-  const { port } = http.address() as AddressInfo
-  return { redirectUri: `http://127.0.0.1:${port}${CALLBACK_PATH}`, code, close: () => close(http) }
-}
-
-/** Reads the address the person copied from a browser on another machine. */
-function readAddress(address: string, state: string, server: ServerMetadata): string {
-  const url = URL.parse(address.trim())
-  if (url?.pathname !== CALLBACK_PATH)
-    throw new T3LoginError('rejected', 'That is not the address the browser ended on')
-  const result = readCallback(url.searchParams, state, server)
-  if (typeof result !== 'string') throw result
-  return result
-}
-
-function readCallback(params: URLSearchParams, state: string, server: ServerMetadata): string | T3LoginError {
-  const returned = params.getAll('state')
-  if (returned.length !== 1 || !sameText(returned[0], state)) {
-    return new T3LoginError('state_mismatch', 'The browser returned from a different sign-in')
-  }
-  const issuer = params.get('iss')
-  if (issuer === null ? server.authorization_response_iss_parameter_supported : issuer !== server.issuer) {
-    return new T3LoginError('state_mismatch', 'The browser returned from a different server')
-  }
-  const error = params.get('error')
-  if (error === 'access_denied') return new T3LoginError('denied', 'The T3 sign-in was declined')
-  if (error !== null) {
-    const detail = OAUTH_ERRORS.includes(error) ? `: ${error}` : ''
-    return new T3LoginError('rejected', `T3 refused the sign-in${detail}`)
-  }
-  const codes = params.getAll('code')
-  return codes.length === 1 && codes[0] !== ''
-    ? codes[0]
-    : new T3LoginError('rejected', 'T3 returned no sign-in code')
-}
-
-function sameText(left: string, right: string): boolean {
-  const digest = (value: string) => createHash('sha256').update(value).digest()
-  return timingSafeEqual(digest(left), digest(right))
-}
-
-function page(response: ServerResponse, status: number, text: string): void {
-  response
-    .writeHead(status, {
-      'content-type': 'text/plain; charset=utf-8',
-      'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer',
-      'x-content-type-options': 'nosniff',
-      connection: 'close',
-    })
-    .end(text)
-}
-
-function close(http: Server): void {
-  http.close()
-  // Browsers hold spare connections open, which would keep the process alive.
-  http.closeAllConnections()
 }

@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { stdin, stdout } from 'node:process'
 import { createInterface } from 'node:readline/promises'
 import { Writable } from 'node:stream'
+import { parseArgs } from 'node:util'
 import { ZodError, z } from 'zod'
 import { backup, restore } from './backup.js'
 import { pairing, privateDir, readPrivate, replacePrivate, savePrivate, settings } from './config.js'
@@ -13,7 +14,11 @@ import { health } from './ops/health.js'
 import { serviceCommand } from './ops/service.js'
 import { update } from './ops/update.js'
 import { createService, t3Runtime } from './service.js'
+import { connectionName, Connections, reads, type Connection } from './connections/index.js'
+import { known } from './connections/known.js'
+import { isSafe, signInTo } from './connections/sign-in.js'
 import { Logins, siteName } from './logins.js'
+import { McpClient } from './mcp.js'
 import { configure, findOnPath } from './setup.js'
 import { Store } from './store.js'
 import { T3LoginError, T3RuntimeError, loginToT3 } from './t3/index.js'
@@ -33,6 +38,7 @@ const help = `Dashes · one assistant you can text
   health     Check Dashes, Docker, T3 and disk space
   update     Pull and build the latest version
   login      Sign in to T3 again
+  connections  List connected accounts and apps. Also: connections add NAME [URL], connections remove NAME
   logins     List saved logins for sites. Also: logins add SITE, logins remove SITE
   inspect    Show recent turns and messages
   backup     Save state to the backups folder, or a chosen folder
@@ -223,6 +229,72 @@ function show(report: { ok: boolean; lines: string[] }) {
   if (!report.ok) process.exitCode = 1
 }
 
+async function manageConnections(home: string, args: string[], signal: AbortSignal) {
+  const { positionals, values } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: { key: { type: 'boolean', default: false }, tools: { type: 'string' } },
+  })
+  const [action, name, address, ...rest] = positionals
+  const connections = new Connections(home)
+  if (!action) {
+    const mine = Object.entries(connections.list()).map(([name, about]) => `${name}: ${about}`)
+    console.log(mine.join('\n') || 'Nothing is connected yet.')
+    return console.log(`\nYou can add ${known.map(({ name }) => name).join(', ')}, or any MCP server with \`dashes connections add NAME URL\`.`)
+  }
+  if (!['add', 'remove'].includes(action) || !name || rest.length || !connectionName.safeParse(name).success)
+    throw new Usage('Use `dashes connections`, `dashes connections add gmail`, `dashes connections add NAME URL` or `dashes connections remove NAME`.')
+  if (action === 'remove') {
+    if (!connections.remove(name)) throw new Usage(`There is no connection called ${name}.`)
+    return console.log(`Removed ${name}. To end the sign-in on their side too, remove Dashes in the settings of that account.`)
+  }
+  const listed = known.find((server) => server.name === name)
+  const url = address ?? listed?.url
+  if (!url) throw new Usage(`${name} is not on the list. Give its address too, like \`dashes connections add ${name} https://example.com/mcp\`.`)
+  if (!isSafe(url)) throw new Usage('The address has to start with https://.')
+  const server = listed?.url === url ? listed : undefined
+  if (!server)
+    console.log(`Nobody has checked ${new URL(url).host} for Dashes. Only go on if it belongs to the company whose account you want to connect.`)
+
+  let access: Connection['access']
+  if (values.key) access = await ask('Key:', { hidden: true, signal })
+  else {
+    const signedIn = new AbortController()
+    const given = await signInTo({
+      url,
+      name,
+      scope: server?.scope,
+      params: server?.params,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(20 * 60_000)]),
+      async askClient() {
+        console.log(server?.client ?? `${name} wants an ID that you make in its developer settings. If it gives out keys instead, use --key.`)
+        const id = await ask('Client ID:', { signal })
+        return { id, secret: (await ask('Client secret, if there is one:', { hidden: true, signal })) || undefined }
+      },
+      async onUrl(url) {
+        console.log(`\nOpen this address and sign in:\n\n${url}\n`)
+        if (!stdin.isTTY) return undefined
+        const prompt = 'If the page at the end does not load, paste its address here. Otherwise wait:'
+        return ask(prompt, { signal: AbortSignal.any([signal, signedIn.signal]) }).catch(() => undefined)
+      },
+    }).finally(() => signedIn.abort())
+    access = given ?? null
+  }
+  const token = access && typeof access === 'object' ? access.token : (access ?? undefined)
+  const tools = await new McpClient(url, async () => token, name).listTools({ timeoutMs: 30_000, signal })
+  const wanted = values.tools?.split(',').map((tool) => tool.trim())
+  const missing = wanted?.find((tool) => !tools.some(({ name }) => name === tool))
+  if (missing) throw new Usage(`${name} has no tool ${missing}. It has ${tools.map(({ name }) => name).join(', ')}.`)
+  const allowed = wanted ?? tools.filter(reads).map(({ name }) => name)
+  if (!allowed.length)
+    throw new Usage(`${name} does not say which of its tools only read, so choose some with --tools: ${tools.map(({ name }) => name).join(', ')}`)
+  connections.save(name, { url, about: server?.about ?? (await ask('What is it for, in a few words?', { signal, fallback: name })), tools: allowed, access })
+  console.log(`\nConnected. Jobs that need ${name} can use ${allowed.join(', ')}.`)
+  if (!wanted && allowed.length < tools.length)
+    console.log(`Left out because they can change something: ${tools.filter((tool) => !reads(tool)).map(({ name }) => name).join(', ')}`)
+  console.log('What a job reads there goes to the model you use.')
+}
+
 async function manageLogins(home: string, [action, name, ...rest]: string[]) {
   const logins = new Logins(home)
   if (!action) return console.log(logins.sites().join('\n') || 'No logins saved. Add one with `dashes logins add example.com`.')
@@ -282,6 +354,7 @@ async function main([command, ...rest]: string[]) {
   process.umask(0o077)
   if (!command || command === '--help' || command === 'help') return console.log(help)
   if (command === 'logins') return manageLogins(privateDir(), rest)
+  if (command === 'connections') return manageConnections(privateDir(), rest, new AbortController().signal)
   const commands = ['setup', 'check', 'chat', 'pair', 'run', 'service', 'health', 'update', 'login', 'inspect', 'backup', 'restore', 'demo']
   const [least, most] = { service: [1, 1], restore: [1, 1], backup: [0, 1] }[command] ?? [0, 0]
   if (!commands.includes(command) || rest.length < least! || rest.length > most!)
@@ -354,7 +427,7 @@ main(process.argv.slice(2)).catch((error: unknown) => {
   if (error instanceof ZodError)
     console.error('Check these settings:', error.issues.map((issue) => issue.path.join('.')).join(', '))
   else if (error instanceof T3RuntimeError) console.error(`T3: ${error.message} (${error.code})`)
-  else if (error instanceof T3LoginError) console.error(`T3 sign-in: ${error.message}`)
+  else if (error instanceof T3LoginError) console.error(`Sign-in: ${error.message}`)
   else if (error instanceof TelegramPairingError) console.error('Pairing failed:', error.reason)
   else console.error(error instanceof Error ? error.message : 'Something went wrong.')
   process.exitCode = 1

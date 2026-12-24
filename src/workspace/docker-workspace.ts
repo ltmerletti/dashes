@@ -72,6 +72,8 @@ export interface WorkspaceRun {
   /** Trusted controller only. Promote this run after its result and Job revision are accepted. */
   checkpoint(): Promise<void>
   cancel(): Promise<void>
+  /** Trusted controller only. Lets `mcp` ask about the owner's connections, and answers. */
+  serveConnections?(answer: (line: string) => Promise<string>): void
   /** Trusted controller only. Starts what signs in for the worker, and answers its questions. */
   serveLogins?(answer: (line: string) => Promise<string>): void
 }
@@ -733,6 +735,11 @@ class DockerRun implements WorkspaceRun {
     }
   }
 
+  serveConnections(answer: (line: string) => Promise<string>) {
+    // It runs as the worker, because it knows no secret. Dashes checks every question.
+    this.serve(['exec', '--interactive', '--user', WORKER_USER, this.name, 'node', '/opt/mcp/mcp.js', '--serve'], answer)
+  }
+
   serveLogins(answer: (line: string) => Promise<string>) {
     const command = [
       'exec',
@@ -750,7 +757,11 @@ class DockerRun implements WorkspaceRun {
       '/usr/local/bin/node',
       '/opt/browser/login-server.js',
     ]
-    // It ends with the container. Until then `browse --login` says so if it is not there.
+    this.serve(command, answer)
+  }
+
+  /** It ends with the container. Until then `mcp` or `browse --login` says so if it is not there. */
+  private serve(command: string[], answer: (line: string) => Promise<string>) {
     void this.docker(command, {
       timeoutMs: this.config.runSeconds * 1000,
       outputBytes: MANAGEMENT.outputBytes,

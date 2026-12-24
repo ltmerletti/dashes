@@ -5,7 +5,7 @@ import type { TurnInput, TurnResult } from '../contracts.js'
 import { resolveConfig, type ResolvedConfig, type RoleConfig, type T3RuntimeConfig } from './config.js'
 import { T3Detach, T3RuntimeError, toRuntimeError, type T3ErrorDetails } from './errors.js'
 import { readFinalText } from './final-text.js'
-import { abortable, McpClient, McpError } from './mcp.js'
+import { abortable, McpClient, McpError } from '../mcp.js'
 import * as shape from './schemas.js'
 
 export type { T3RuntimeConfig } from './config.js'
