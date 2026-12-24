@@ -39,9 +39,42 @@ Only Jobs with the browser tool use this image. The tool is stored on the Job an
 
 `sandbox/browser/open.js` is the only file that knows the browser and the driver. [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright) is Playwright changed so that pages cannot tell they are being driven. To use another driver with Playwright's interface, change that file and the line in `sandbox/browser/package.json`.
 
-It is real Chrome in an ordinary window on a virtual screen, with the owner's timezone and without the switches that Playwright adds for testing. Its user agent, brands, screen and graphics are its own, so they agree with each other. The profile, with its cookies, is kept in the Job's files. Nothing is signed in. Rebuild the image now and then to get a current Chrome.
+It is real Chrome in an ordinary window on a virtual screen, with the owner's timezone and without the switches that Playwright adds for testing. Its user agent, brands, screen and graphics are its own, so they agree with each other. The profile, with its cookies, is kept in the Job's files. It is not signed in anywhere. Rebuild the image now and then to get a current Chrome.
 
 Chrome runs with `--no-sandbox`, because the container has no privileges for it to build its own. The container is the sandbox, with the same filter in front of it. The limits are higher, and are listed as `browserLimits` in `src/service.ts`. Memory is `sandbox.browserMemoryMb` in the configuration, 2048 by default.
+
+## Signing in
+
+A Job can have logins, which are sites where it may use the owner's account. The main agent gives them to it, like the browser tool, and they come with this image.
+
+`browse --login example.com` signs in, and `browse --as example.com URL...` then opens pages of that site signed in. Scripts use `open({ as: 'example.com' })`. Each site has its own profile in `/workspace/.browser/signed-in`, apart from the ordinary one, and is kept with the Job's files. If the session still works, `--login` says so and does nothing else.
+
+How it works:
+
+1. When a run with logins starts, Dashes also starts `login-server.js` in the container with `docker exec`, as user 1001. The worker is user 1000. Dashes keeps its input and output.
+2. `browse --login` asks it to sign in, through the socket `/login/ask.sock`. It opens a Chrome of its own and finds the form.
+3. It asks Dashes for the login. Dashes checks that the Job has that site, that the last sign-in was over an hour ago or the owner has asked for something since, and that the site has not refused this password before. The password then goes in through the input.
+4. It fills in the form and waits for the result. The worker gets the cookies and storage of the site, and a sentence on how it went.
+
+It fills in only on `https` pages of that site or a subdomain of it, only in forms that send to the same, and only in the username, password and code fields. The username and password can be on one page or two. If the site asks for a code, wants a person, or says AI agents may not use it, it stops and says what the site asks for. It does not tick or solve anything. When the owner texts the code, the next run fills it in on the page that was waiting.
+
+The worker cannot read the password from:
+
+- the process list or the environment, because it is in neither
+- the memory, files or input of that Chrome, because they belong to another user and nothing in the container has the privileges to get around that
+- a debugging port, because Chrome is driven through a pipe and has none
+- the screen or keyboard, because the virtual screen needs a key that only user 1001 can read
+- the page, because that Chrome closes before the worker gets the session. Anything the site stored with the password in it is left out
+
+What is still possible:
+
+- **The worker has the session.** It can do in the account what a signed-in person can, and could send the cookies to any website, where they work until the site ends the session. On some sites that is enough to change the password or read saved details.
+- **Someone else's page on the same site.** The worker can say which page to sign in on. If strangers can put pages of their own on the site or a subdomain of it, one of those could take the password. Save the login for the exact host of the sign-in page, such as `accounts.example.com`, to rule out the others.
+- **The site itself.** A site that shows the password after signing in, or stores it scrambled, gives it to the worker.
+- **A hole in Linux or Chrome.** Both users share one container, and this Chrome runs without its own sandbox. A page or a worker that breaks out of its user could read the password while it is being filled in.
+- **A login sent by text.** It has been through the chat app, T3 and the model, and their copies stay. Dashes removes the password from its own database once the main agent saves the login. If the agent fails to, the text stays there like any other, and a worker for that message sees it.
+
+Logins are in `logins.json` in the state folder, readable only by the user Dashes runs as. They are not encrypted, like the other secrets there. Removing one does not end sessions that Jobs already have.
 
 ## Run tests
 
@@ -61,7 +94,7 @@ DASHES_DOCKER_SOCKET="$(docker context inspect --format '{{.Endpoints.docker.Hos
   DASHES_WORKSPACE_IMAGE=dashes-worker:dev \
   DASHES_BROWSER_IMAGE=dashes-browser:dev \
   DASHES_WORKSPACE_REQUIRE_CURL=1 \
-  npm test -- test/workspace.test.ts test/workspace-pi.test.ts test/workspace-docker.test.ts test/pi-docker.test.ts
+  npm test -- test/workspace.test.ts test/workspace-pi.test.ts test/workspace-docker.test.ts test/logins-docker.test.ts test/pi-docker.test.ts
 ```
 
 The defaults are `/usr/local/bin/docker`, `/var/run/docker.sock`, and `python:3.13-alpine`.
@@ -103,6 +136,7 @@ All options are validated with Zod in `DockerWorkspace`.
 | `pidsLimit` | `256` | `16`–`4096` |
 | `workspaceSizeMb` | `128` | `4`–`2048` |
 | `tmpSizeMb` | `64` | `4`–`1024` |
+| `loginSizeMb` | none | `4`–`1024` |
 | `openFiles` | `512` | `64`–`65536` |
 | `checkpointMaxBytes` | `max(160, 1.5 * workspaceSizeMb)` MiB | `1 MiB`–`4 GiB` |
 | `egress` | `false` (`--network=none`) | `boolean` or `EgressOptions` |
@@ -110,9 +144,9 @@ All options are validated with Zod in `DockerWorkspace`.
 
 Dashes itself gives each worker 4 GB of memory at most (`sandbox.memoryMb` in `config.json`), half of that for files, and 10 GB of network traffic per run. A worker with Chrome has 2 GB (`sandbox.browserMemoryMb`).
 
-`TOOL_BYTES` remains 64 KiB for combined command output and file read/write payloads. Pictures have their own limit. Workspace and scratch tmpfs mounts keep `nosuid,nodev`. Scratch is also `noexec`. The workspace allows execution so agents can run tools they install. Both scale `nr_inodes` with their configured sizes. The `fsize` ulimit matches `max(workspaceSizeMb, tmpSizeMb)` and `nofile` matches `openFiles`.
+`TOOL_BYTES` remains 64 KiB for combined command output and file read/write payloads. Pictures have their own limit. Workspace and scratch tmpfs mounts keep `nosuid,nodev`. Scratch is also `noexec`. With `loginSizeMb`, scratch is shared by both users like `/tmp` on any Linux, and `/login` belongs to user 1001. The workspace allows execution so agents can run tools they install. Both scale `nr_inodes` with their configured sizes. The `fsize` ulimit matches `max(workspaceSizeMb, tmpSizeMb)` and `nofile` matches `openFiles`.
 
-The worker container runs with a read-only root filesystem, `--ipc=none`, `--init`, `--no-healthcheck`, `--log-driver=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges=true`, root-owned `/bin/sleep` PID 1/2 enforcing `runSeconds`, and UID/GID 1000 for all tool operations.
+The worker container runs with a read-only root filesystem, `--ipc=none`, `--init`, `--no-healthcheck`, `--log-driver=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges=true`, root-owned `/bin/sleep` PID 1/2 enforcing `runSeconds`, and UID/GID 1000 for all tool operations. Only the browser that signs in runs as 1001.
 
 ## Opt-in egress filtering proxy
 

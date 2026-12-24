@@ -74,6 +74,20 @@ You can send photos over Telegram, and jobs can send photos back, such as a pict
 
 Quiet hours, the model, the time limit and the spending and request limits are set in `~/.local/state/dashes/config.json`.
 
+## Logins
+
+Some tasks need your account on a site. Save the login once on the server, and jobs you ask for something that needs it can sign in there:
+
+```sh
+node dist/cli.js logins add example.com
+node dist/cli.js logins                    # list the sites
+node dist/cli.js logins remove example.com
+```
+
+You can also text it, like "my login for example.com is ...". Dashes then removes the password from its own records and deletes the Telegram message, but it has also been through Telegram, T3 and the model you use.
+
+Dashes fills the password in itself, only on that site, and the worker isn't given it. The worker does get to use the account once it's signed in, so save only logins you're fine with it using. If the site asks for a code, Dashes texts you and you can text it back. A job signs in to a site once an hour at most, unless you ask for more. [What a worker could still do](docs/workspace.md#signing-in) is in the notes on the sandbox.
+
 ## How it works
 
 <img src="docs/assets/parts.svg" width="100%" alt="What runs where. You text Dashes from Telegram or a terminal. On your server, Dashes saves messages, runs the timers, sends the texts and starts containers. It passes your messages to the main agent, which runs in T3 Code and hands out the tasks. Each task goes to a worker, a separate agent in T3 Code that does that task and sends back a report. It runs each worker&#x27;s commands in a new Docker container, which can reach the public web on ports 80 and 443 through a filter.">
@@ -90,7 +104,7 @@ You can ask what a job has got through and what it has cost.
 
 Messages, jobs, schedules and reports are stored in SQLite, so everything picks up again after a crash or restart.
 
-Pi or OpenCode runs on the server, but a worker's shell commands run in its container. The container has that job's files and access to the public web. It can't reach the server's files, your local network or other jobs. It can upload anything it has, so don't put passwords in a task.
+Pi or OpenCode runs on the server, but a worker's shell commands run in its container. The container has that job's files and access to the public web. It can't reach the server's files, your local network or other jobs. It can upload anything it has, so don't put passwords in a task. Save them as logins instead.
 
 You can set a limit in dollars a day, for everything and for any one job. Setup asks for both. At a limit, scheduled jobs wait until midnight and Dashes tells you which ones. Chat and anything you ask for right then still run, so the limit can be passed a little. Tell Dashes to change a limit whenever you like. On a subscription, the amounts are what it would have cost at list price. If nobody knows a model's price, it doesn't count towards a limit.
 

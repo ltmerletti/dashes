@@ -16,12 +16,13 @@ Findings from the 12-hour test on December 22 and 23, 2026 (35 Jobs, 370 finishe
 - A quiet report has to say which rule it used and what came closest, so the review has something to check.
 - Setup asks for quiet hours.
 - A repeating Job can leave a small check that Dashes runs on its own clock without a model. An agent starts only when it finds something, when it fails three times, and once a day.
+- The owner can save a login for a site. Dashes fills it in, and the worker is not given the password. Signed-in browsing has its own profile, and a Job signs in once an hour at most unless the owner asks.
 - The browser image knows older timezone names such as `America/Indianapolis`.
 
 ## Logins and keys
 
-- [ ] Let the owner give a key or sign in without the worker seeing it (see "Servers that need a sign-in" in ROADMAP.md). Until then Dashes can only say what one would add.
-- [ ] Keep signed-in and signed-out browsing apart, each with its own profile and its own limit. The signed-in one never runs more than hourly without asking.
+- [ ] Let the owner give a key, or sign in to an MCP server, without the worker seeing it (see "Servers that need a sign-in" in ROADMAP.md).
+- [ ] Try logins on real sites. They have only been tried on made-up ones.
 
 ## Judge rules, not only results
 
