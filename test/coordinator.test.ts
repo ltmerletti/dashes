@@ -1865,6 +1865,41 @@ describe("the owner's own words", () => {
   })
 })
 
+describe('connections', () => {
+  it('are offered to the main agent, and a Job reads only the ones it was given', async () => {
+    const list: Record<string, string> = { gmail: 'Gmail', notion: 'Notion' }
+    const refused: string[] = []
+    const { ask, turns, db, advance } = setup(
+      {
+        owner: async (message, { call, context }) => {
+          expect(context.connections).toEqual(list)
+          if (message !== 'watch my mail') return 'ok'
+          await call('start_task', { name: 'A', task: 'Read it', connections: ['work'] }).catch((error: Error) => refused.push(error.message))
+          refused.push(String(await call('find_connection', { words: ['fastmail'] })))
+          await call('schedule_job', { name: 'Mail', task: 'Watch the mail', connections: ['gmail'], every: '1h' })
+          return 'On it'
+        },
+      },
+      { connections: { list: () => list } },
+    )
+    await ask('watch my mail')
+    expect(refused[0]).toMatch(/no connection called work. There are gmail, notion/)
+    expect(refused[1]).toContain('dashes connections add fastmail')
+    const worker = turns.find(({ kind }) => kind === 'worker')!
+    expect(worker.input.connections).toEqual(['gmail'])
+    expect(worker.input.prompt).toContain('`mcp gmail`')
+    expect(worker.input.prompt).toContain('cannot reach the web')
+    expect(db.job(1)!.connections).toEqual(['gmail'])
+    // One that is gone is not promised to the next run.
+    delete list.gmail
+    await advance(HOUR)
+    const next = turns.filter(({ kind }) => kind === 'worker').at(-1)!
+    expect(next).not.toBe(worker)
+    expect(next.input.connections).toBeUndefined()
+    expect(next.input.prompt).toContain('it reaches the public web')
+  })
+})
+
 describe('pictures', () => {
   const photo = { type: 'image/jpeg', data: Buffer.from('a photo').toString('base64') }
   const report = { ...result, pictures: [{ path: 'front.jpg', caption: 'The front' }] }

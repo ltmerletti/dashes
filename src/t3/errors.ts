@@ -1,4 +1,4 @@
-import { McpError } from './mcp.js'
+import { McpError } from '../mcp.js'
 
 export type T3ErrorCode =
   | 'invalid_input'

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { AgentRuntime, CheckResult, ToolHandler, ToolSpec, TurnInput, TurnResult } from '../contracts.js'
+import type { Connections } from '../connections/index.js'
 import type { Logins } from '../logins.js'
 import type { DockerWorkspace, WorkspaceRun } from '../workspace/docker-workspace.js'
 import { bindPiWorkspace } from '../workspace/pi-binding.js'
@@ -36,6 +37,9 @@ export interface SandboxOptions {
   /** For Jobs that have the browser tool. Shares its saved files with `workspace`. */
   browserWorkspace: Pick<DockerWorkspace, 'open'>
   logins?: Pick<Logins, 'answer'>
+  connections?: Pick<Connections, 'answer'>
+  /** For a Job with a connection and no browser. It has no way out, so nothing it reads can make it leak. */
+  closedWorkspace?: Pick<DockerWorkspace, 'open'>
 }
 
 /** A worker run that is certainly over, because its sandbox is gone. Retrying it is safe. */
@@ -130,11 +134,12 @@ export class SandboxRuntime implements AgentRuntime {
 
   /** Takes no T3 project, so it never keeps an agent waiting. */
   async check(
-    { jobId, tools, command }: Parameters<AgentRuntime['check']>[0],
+    { jobId, tools, connections, command }: Parameters<AgentRuntime['check']>[0],
     signal: AbortSignal,
   ): Promise<CheckResult> {
-    const run = await this.workspaceFor(tools).open(`job-${jobId}`, signal)
+    const run = await this.workspaceFor(tools, connections).open(`job-${jobId}`, signal)
     try {
+      this.connect(run, connections)
       const result = await run.execute({ op: 'shell', command }, signal)
       return { ...result, settle: (accepted) => (accepted ? run.checkpoint() : run.cancel()) }
     } catch (error) {
@@ -143,14 +148,21 @@ export class SandboxRuntime implements AgentRuntime {
     }
   }
 
-  private workspaceFor(tools?: TurnInput['tools']) {
-    return tools?.includes('browser') ? this.options.browserWorkspace : this.options.workspace
+  private workspaceFor(tools?: TurnInput['tools'], connections?: string[]) {
+    const { browserWorkspace, closedWorkspace, workspace } = this.options
+    if (tools?.includes('browser')) return browserWorkspace
+    return connections?.length && closedWorkspace ? closedWorkspace : workspace
+  }
+
+  private connect(run: WorkspaceRun, names?: string[]) {
+    const { connections } = this.options
+    if (connections && names?.length) run.serveConnections?.((line) => connections.answer(names, line))
   }
 
   private async runWorker(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult> {
     const { home, slots, helperSlots, workerTools, leadTools } = this.options
     const leads = !!input.lead && helperSlots.length > 0
-    const workspace = this.workspaceFor(input.tools)
+    const workspace = this.workspaceFor(input.tools, input.connections)
     const jobId = input.jobId
     if (!jobId) throw new Error('A worker needs a Job')
     const slot = slots.find((candidate) => ![...this.leases.values()].includes(candidate))
@@ -192,6 +204,7 @@ export class SandboxRuntime implements AgentRuntime {
       cleanup.push(() => signal.removeEventListener('abort', over))
       const run = await workspace.open(`job-${jobId}`, life.signal)
       cleanup.push(() => run.cancel())
+      this.connect(run, input.connections)
       const { logins } = this.options
       const { logins: grant } = input
       if (logins && grant) run.serveLogins?.(async (line) => logins.answer(jobId, grant, line))
@@ -329,7 +342,7 @@ export class SandboxRuntime implements AgentRuntime {
       // Read now and not when the work was handed out, so it has what earlier helpers added.
       const file = await run.execute({ op: 'read', path: 'guide.md' })
       const guide = file.exitCode === 0 ? file.stdout.slice(0, 8000) : undefined
-      const prompt = helperPrompt({ part, guide, tools: lead.tools ?? [], logins: lead.logins?.sites, now: new Date().toString() })
+      const prompt = helperPrompt({ part, guide, tools: lead.tools ?? [], logins: lead.logins?.sites, connections: lead.connections, now: new Date().toString() })
       const title = lead.title && `${lead.title}, helper ${n}`
       const result = await this.inner.run(
         { role: 'worker', requestId: randomUUID(), jobId: id, prompt, title },

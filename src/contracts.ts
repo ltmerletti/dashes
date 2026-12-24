@@ -66,6 +66,8 @@ export interface TurnInput {
   tools?: WorkerTool[]
   /** For a worker that may use an account of the owner. */
   logins?: LoginGrant
+  /** For a worker that may use connections of the owner, by name. */
+  connections?: string[]
   /** For a worker that is in charge of a repeating Job and has helpers. */
   lead?: boolean
   /** Put into a worker's files before it starts. Paths are inside its workspace. */
@@ -112,5 +114,8 @@ export interface AgentRuntime {
   /** `onTool` is only called while the turn is running. */
   run(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult>
   /** Runs one command in a Job's sandbox, without an agent. */
-  check(input: { jobId: string; tools: WorkerTool[]; command: string }, signal: AbortSignal): Promise<CheckResult>
+  check(
+    input: { jobId: string; tools: WorkerTool[]; connections?: string[]; command: string },
+    signal: AbortSignal,
+  ): Promise<CheckResult>
 }

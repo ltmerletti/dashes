@@ -1,4 +1,4 @@
-import { McpError, type CallOptions, type McpClient } from './mcp.js'
+import { McpError, type CallOptions, type McpClient } from '../mcp.js'
 import { timeline } from './schemas.js'
 
 const PAGE_ITEMS = 50

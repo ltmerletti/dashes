@@ -1,7 +1,7 @@
 import { posix } from 'node:path'
 import { endpoint as endpointSchema } from './config.js'
 import { T3RuntimeError, toRuntimeError } from './errors.js'
-import { McpClient } from './mcp.js'
+import { McpClient } from '../mcp.js'
 import * as shape from './schemas.js'
 
 const REQUEST_TIMEOUT_MS = 30_000

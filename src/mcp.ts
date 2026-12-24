@@ -1,22 +1,27 @@
 import { z } from 'zod'
 
 const PROTOCOL = '2025-06-18'
+/** Newer and older versions that work the same for listing and calling tools. */
+const PROTOCOLS = [PROTOCOL, '2025-11-25', '2025-03-26']
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 /**
- * - `unauthorized`: T3 refused the token, so the call did not run.
+ * - `unauthorized`: the server refused the token, so the call did not run.
  * - `transport`: no usable reply. The call may have run.
- * - `tool`: T3 answered with a failure.
+ * - `tool`: the server answered with a failure.
  */
 export type McpErrorKind = 'unauthorized' | 'transport' | 'tool'
 
 export class McpError extends Error {
   readonly kind: McpErrorKind
+  /** Where the server says how to sign in, if it does. */
+  readonly signIn: string | undefined
 
-  constructor(kind: McpErrorKind, message: string, options?: { cause?: unknown }) {
+  constructor(kind: McpErrorKind, message: string, options?: { cause?: unknown; signIn?: string }) {
     super(message, options)
     this.name = 'McpError'
     this.kind = kind
+    this.signIn = options?.signIn
   }
 }
 
@@ -32,7 +37,9 @@ const toolPage = z.object({
   tools: z.array(
     z.object({
       name: z.string(),
-      inputSchema: z.object({ properties: z.record(z.string(), z.unknown()).optional() }),
+      description: z.string().optional(),
+      inputSchema: z.looseObject({ properties: z.record(z.string(), z.unknown()).optional() }),
+      annotations: z.object({ readOnlyHint: z.boolean().optional() }).optional(),
     }),
   ),
   nextCursor: z.string().optional(),
@@ -50,18 +57,24 @@ export interface CallOptions {
   signal?: AbortSignal
 }
 
-/** The part of MCP over Streamable HTTP that T3's `/mcp` endpoint needs. */
+/** The part of MCP over Streamable HTTP that listing and calling tools needs. */
 export class McpClient {
   readonly #endpoint: string
-  readonly #token: string
+  readonly #token: () => string | undefined | Promise<string | undefined>
+  readonly #name: string
+  #connected = false
+  /** Not every server gives one. */
   #sessionId: string | undefined
+  #protocol = PROTOCOL
   #connecting: Promise<void> | undefined
   #nextId = 1
   #generation = 0
 
-  constructor(endpoint: string, token: string) {
+  /** `name` is what errors call the server. */
+  constructor(endpoint: string, token: string | (() => Promise<string | undefined>), name = 'T3') {
     this.#endpoint = endpoint
-    this.#token = token
+    this.#token = typeof token === 'string' ? () => token : token
+    this.#name = name
   }
 
   /** Changes whenever a new MCP session starts, for example after T3 restarts. */
@@ -74,21 +87,28 @@ export class McpClient {
     const seen = new Set<string>()
     let cursor: string | undefined
     do {
-      const page = parse(
+      const page = this.#parse(
         toolPage,
         await this.#request('tools/list', cursor === undefined ? {} : { cursor }, options),
       )
       tools.push(...page.tools)
       cursor = page.nextCursor
       if (cursor !== undefined && seen.has(cursor))
-        throw new McpError('transport', 'T3 repeated a tool list cursor')
+        throw new McpError('transport', `${this.#name} repeated a tool list cursor`)
       if (cursor !== undefined) seen.add(cursor)
     } while (cursor !== undefined)
     return tools
   }
 
+  /** What the tool answered, as text. A failure is only text to the caller. */
+  async callForText(name: string, args: Record<string, unknown>, options: CallOptions) {
+    const result = this.#parse(callResult, await this.#request('tools/call', { name, arguments: args }, options))
+    const text = result.content.map((part) => part.text ?? `[${part.type}]`).join('\n')
+    return { text: text || JSON.stringify(result.structuredContent ?? {}), failed: result.isError === true }
+  }
+
   async callTool(name: string, args: Record<string, unknown>, options: CallOptions): Promise<unknown> {
-    const result = parse(callResult, await this.#request('tools/call', { name, arguments: args }, options))
+    const result = this.#parse(callResult, await this.#request('tools/call', { name, arguments: args }, options))
     const text = result.content.map((part) => part.text ?? '').join('\n')
     if (result.isError === true) throw new McpError('tool', `${name}: ${failureText(text)}`)
     if (result.structuredContent !== undefined) return result.structuredContent
@@ -115,20 +135,20 @@ export class McpClient {
   async #request(method: string, params: unknown, options: CallOptions): Promise<unknown> {
     for (let attempt = 0; ; attempt += 1) {
       await this.#connect(options)
-      const sessionId = this.#sessionId
+      const generation = this.#generation
       const response = await this.#post({ jsonrpc: '2.0', id: this.#nextId++, method, params }, options)
-      // T3 answers 404 for an unknown session before it runs anything, so one resend is safe.
+      // A server answers 404 for an unknown session before it runs anything, so one resend is safe.
       if (response === 'session_lost') {
-        if (this.#sessionId === sessionId) this.#sessionId = undefined
+        if (this.#generation === generation) this.#connected = false
         if (attempt === 0) continue
-        throw new McpError('transport', 'T3 dropped the MCP session twice')
+        throw new McpError('transport', `${this.#name} dropped the MCP session twice`)
       }
       return response
     }
   }
 
   async #connect(options: CallOptions): Promise<void> {
-    while (this.#sessionId === undefined) {
+    while (!this.#connected) {
       if (this.#connecting === undefined) {
         // Shared by concurrent calls, so one caller's abort must not cancel it.
         this.#connecting = this.#initialize(options.timeoutMs).finally(() => {
@@ -154,13 +174,14 @@ export class McpClient {
       { timeoutMs },
       true,
     )
-    if (result === 'session_lost') throw new McpError('transport', 'T3 has no MCP endpoint at this address')
-    const { protocolVersion } = parse(initializeResult, result)
-    if (protocolVersion !== PROTOCOL)
-      throw new McpError('transport', `T3 chose unsupported MCP version ${protocolVersion}`)
-    if (this.#sessionId === undefined) throw new McpError('transport', 'T3 did not return an MCP session')
+    if (result === 'session_lost') throw new McpError('transport', `${this.#name} has no MCP endpoint at this address`)
+    const { protocolVersion } = this.#parse(initializeResult, result)
+    if (!PROTOCOLS.includes(protocolVersion))
+      throw new McpError('transport', `${this.#name} chose unsupported MCP version ${protocolVersion}`)
+    this.#protocol = protocolVersion
     this.#generation += 1
     await this.#post({ jsonrpc: '2.0', method: 'notifications/initialized' }, { timeoutMs })
+    this.#connected = true
   }
 
   async #post(
@@ -170,15 +191,16 @@ export class McpClient {
   ): Promise<unknown> {
     const timeout = AbortSignal.timeout(timeoutMs)
     try {
+      const token = await this.#token()
       const response = await fetch(this.#endpoint, {
         method: 'POST',
         // A redirect could carry the bearer token to another host.
         redirect: 'error',
         headers: {
           accept: 'application/json, text/event-stream',
-          authorization: `Bearer ${this.#token}`,
+          ...(token !== undefined && { authorization: `Bearer ${token}` }),
           'content-type': 'application/json',
-          'mcp-protocol-version': PROTOCOL,
+          'mcp-protocol-version': takeSession ? PROTOCOL : this.#protocol,
           ...(this.#sessionId === undefined || takeSession ? {} : { 'mcp-session-id': this.#sessionId }),
         },
         body: JSON.stringify(message),
@@ -186,15 +208,15 @@ export class McpClient {
       })
       if (!response.ok) {
         await response.body?.cancel()
-        if (response.status === 401) throw new McpError('unauthorized', 'T3 refused the MCP token')
+        if (response.status === 401) throw this.#refused(response)
         if (response.status === 404) return 'session_lost'
-        throw new McpError('transport', `T3 answered ${message.method} with HTTP ${response.status}`)
+        throw new McpError('transport', `${this.#name} answered ${message.method} with HTTP ${response.status}`)
       }
       if (message.id === undefined) {
         await response.body?.cancel()
         return undefined
       }
-      const reply = await readReply(response, message.id)
+      const reply = await this.#read(response, message.id)
       if (reply.error !== undefined) {
         throw new McpError('tool', `${message.method}: ${reply.error.message.slice(0, 500)}`)
       }
@@ -204,54 +226,59 @@ export class McpClient {
       if (signal?.aborted) throw signal.reason
       if (cause instanceof McpError) throw cause
       const problem = timeout.aborted ? `timed out after ${timeoutMs} ms` : 'failed'
-      throw new McpError('transport', `T3 request ${message.method} ${problem}`, { cause })
+      throw new McpError('transport', `${this.#name} request ${message.method} ${problem}`, { cause })
     }
   }
-}
 
-async function readReply(response: Response, id: number): Promise<Envelope> {
-  const stream = response.headers.get('content-type')?.startsWith('text/event-stream') === true
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let bytes = 0
-  for await (const chunk of response.body ?? []) {
-    bytes += chunk.byteLength
-    if (bytes > MAX_RESPONSE_BYTES) throw new McpError('transport', 'T3 sent an oversized reply')
-    buffer += decoder.decode(chunk, { stream: true })
-    if (!stream) continue
-    // The server may hold the stream open after the reply, so stop at the matching event.
-    const events = buffer.split(/\r?\n\r?\n/)
-    buffer = events.pop() ?? ''
-    for (const event of events) {
-      const reply = matchEvent(event, id)
-      if (reply !== undefined) return reply
-    }
+  #refused({ headers }: Response) {
+    const signIn = /resource_metadata="?([^", ]+)/.exec(headers.get('www-authenticate') ?? '')?.[1]
+    return new McpError('unauthorized', `${this.#name} refused the ${this.#name === 'T3' ? 'MCP token' : 'sign-in'}`, { signIn })
   }
-  buffer += decoder.decode()
-  const reply = stream ? matchEvent(buffer, id) : matchMessage(buffer, id)
-  if (reply === undefined) throw new McpError('transport', 'T3 closed the reply without an answer')
-  return reply
-}
 
-function matchEvent(event: string, id: number): Envelope | undefined {
-  const data = event
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith('data:'))
-    .map((line) => line.slice(5).trimStart())
-    .join('\n')
-  return data === '' ? undefined : matchMessage(data, id)
-}
+  async #read(response: Response, id: number): Promise<Envelope> {
+    const stream = response.headers.get('content-type')?.startsWith('text/event-stream') === true
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let bytes = 0
+    for await (const chunk of response.body ?? []) {
+      bytes += chunk.byteLength
+      if (bytes > MAX_RESPONSE_BYTES) throw new McpError('transport', `${this.#name} sent an oversized reply`)
+      buffer += decoder.decode(chunk, { stream: true })
+      if (!stream) continue
+      // The server may hold the stream open after the reply, so stop at the matching event.
+      const events = buffer.split(/\r?\n\r?\n/)
+      buffer = events.pop() ?? ''
+      for (const event of events) {
+        const reply = this.#event(event, id)
+        if (reply !== undefined) return reply
+      }
+    }
+    buffer += decoder.decode()
+    const reply = stream ? this.#event(buffer, id) : this.#message(buffer, id)
+    if (reply === undefined) throw new McpError('transport', `${this.#name} closed the reply without an answer`)
+    return reply
+  }
 
-function matchMessage(text: string, id: number): Envelope | undefined {
-  const message = parse(envelope, JSON.parse(text))
-  return message.id === id ? message : undefined
-}
+  #event(event: string, id: number): Envelope | undefined {
+    const data = event
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart())
+      .join('\n')
+    return data === '' ? undefined : this.#message(data, id)
+  }
 
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
-  const parsed = schema.safeParse(value)
-  if (!parsed.success)
-    throw new McpError('transport', 'T3 sent an unexpected MCP message', { cause: parsed.error })
-  return parsed.data
+  #message(text: string, id: number): Envelope | undefined {
+    const message = this.#parse(envelope, JSON.parse(text))
+    return message.id === id ? message : undefined
+  }
+
+  #parse<T>(schema: z.ZodType<T>, value: unknown): T {
+    const parsed = schema.safeParse(value)
+    if (!parsed.success)
+      throw new McpError('transport', `${this.#name} sent an unexpected MCP message`, { cause: parsed.error })
+    return parsed.data
+  }
 }
 
 /** T3 0.1.17 sends its own failures as JSON with a code and message, and others as plain text. */

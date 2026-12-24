@@ -5,6 +5,7 @@ import { readPrivate, replacePrivate, settings, type Settings } from './config.j
 import { startGate } from './gate.js'
 import { Coordinator, type CoordinatorOptions } from './coordinator.js'
 import { startHeartbeat } from './ops/health.js'
+import { Connections } from './connections/index.js'
 import { Logins } from './logins.js'
 import { leadTools, mainTools, workerTools } from './protocol.js'
 import { SandboxRuntime } from './sandbox/runtime.js'
@@ -80,7 +81,7 @@ export function createService(
   }
   // Setups from before workers had room for a repository have 512 here.
   const memoryMb = Math.max(sandbox.memoryMb, 2048)
-  const workspace = new DockerWorkspace({
+  const plain = {
     ...shared,
     image: sandbox.image,
     memoryMb,
@@ -89,8 +90,12 @@ export function createService(
     pidsLimit: 1024,
     openFiles: 8192,
     tmpSizeMb: 512,
+  }
+  const workspace = new DockerWorkspace({
+    ...plain,
     egress: { requestTimeoutMs: 300_000, maxTotalBytes: DOWNLOAD_BYTES },
   })
+  const closedWorkspace = new DockerWorkspace(plain)
   const browserWorkspace = new DockerWorkspace({
     ...shared,
     image: sandbox.browserImage,
@@ -99,6 +104,7 @@ export function createService(
     ...browserLimits,
   })
   const logins = new Logins(home)
+  const connections = new Connections(home)
   const slots = [...config.workerProjects, ...(config.spareProject ? [config.spareProject] : [])]
   // Each needs the other: T3 asks which project a Job's run was given, and the sandbox starts T3 turns.
   const t3 = t3Runtime(config, token, (jobId) => runtime.projectForJob(jobId))
@@ -112,7 +118,9 @@ export function createService(
     leadTools,
     workspace,
     browserWorkspace,
+    closedWorkspace,
     logins,
+    connections,
   })
   const app = new Coordinator(store, runtime, channel, {
     maxWorkers: config.workerProjects.length,
@@ -128,6 +136,7 @@ export function createService(
     },
     turnTimeoutMs: sandbox.minutes * 60_000,
     logins,
+    connections,
     ...options,
   })
   return {
