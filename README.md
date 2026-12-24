@@ -6,7 +6,7 @@ Dashes is a self-hosted assistant you text over Telegram or in a terminal. It gi
 
 Each task goes to a separate agent, so you can keep texting while it works. A task can run once or repeat on a schedule. Repeating jobs keep their files between runs and only text you when they have something to report.
 
-Dashes, T3 Code and the agents all run on a server that stays on, so jobs keep going when your laptop is closed. You text it from your phone and open T3 over [Tailscale](https://tailscale.com). When a site wants a person, such as a check that you are not a robot, Dashes opens a page and texts you the link. You tap through it from your phone, and the job carries on.
+Dashes, T3 Code and the agents all run on a server that stays on, so jobs keep going when your laptop is closed. You text it from your phone and open T3 over [Tailscale](https://tailscale.com).
 
 ## Setup
 

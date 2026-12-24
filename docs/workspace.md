@@ -34,14 +34,8 @@ Only Jobs with the browser tool use this image. The tool is stored on the Job an
 
 - opens pages of one site one after another with pauses, and goes to a site's front page first when it is new to it
 - waits up to 25 seconds for checks that a site runs on its visitors. It does not tick their box or solve picture puzzles or codes
-- when a check does not clear, starts a page for the owner and prints its link. The owner taps what the site waits for and presses Done, and the clearance is saved with the Job's files
-- leaves a part of a site alone for half an hour once it refuses, unless told `--anyway`
+- leaves a part of a site alone for half an hour once it refuses, unless told `--anyway`. A site that says AI agents may not use it is left alone for 30 days, also with `--anyway`
 - saves a screenshot and the largest photos as JPEG files with `--pictures FOLDER`
-
-The page is served by `handoff` in the container, which is `sandbox/browser/handoff.js`. Only one page is open at a time, it lasts 20 minutes without being touched, and it closes by itself when the run ends. The link is `http://ADDRESS:PORT/TOKEN`, with a free host port and 32 random hex characters, and the address is the machine's Tailscale one if it has one. The page shows a live picture of the browser, and taps, scrolling, typing and Enter are passed to it. `/workspace/.browser/handoff.json` holds the link while the page is open, and `/workspace/.browser/cleared.json` says a page was got past. A page the owner got through is opened first on the next run. The clearance cookie is written to `cookies.json` every few seconds, so it also survives the run ending.
-
-The workspace network is internal, so its own published ports do nothing. The port goes on the egress proxy, which is on both networks, and a small forwarder there carries connections to the workspace. That is why `page` is only honoured when egress is on. `page` is set on the browser workspace in `src/service.ts`, and `PAGE_FORWARD` in `src/workspace/docker-workspace.ts` is the forwarder.
-
 
 `sandbox/browser/open.js` is the only file that knows the browser and the driver. [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright) is Playwright changed so that pages cannot tell they are being driven. To use another driver with Playwright's interface, change that file and the line in `sandbox/browser/package.json`.
 

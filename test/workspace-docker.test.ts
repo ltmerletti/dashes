@@ -274,6 +274,8 @@ describe.runIf(enabled)('Docker worker isolation', () => {
     )
     const workspace = new DockerWorkspace({ stateDir, ...opts, egress: true })
     const runs: WorkspaceRun[] = []
+    // Another Dashes on this computer has containers of its own.
+    const before = await listLabeledResources(stateDir)
     try {
       const [a, b] = await Promise.all([workspace.open('egress-a'), workspace.open('egress-b')])
       runs.push(a, b)
@@ -412,8 +414,8 @@ describe.runIf(enabled)('Docker worker isolation', () => {
       await b.checkpoint()
       runs.length = 0
       const leftovers = await listLabeledResources(stateDir)
-      expect(leftovers.containers).toEqual([])
-      expect(leftovers.networks).toEqual([])
+      expect(leftovers.containers.filter((name) => !before.containers.includes(name))).toEqual([])
+      expect(leftovers.networks.filter((name) => !before.networks.includes(name))).toEqual([])
       const files = await readdir(stateDir)
       expect(files.filter((f) => f.endsWith('.lock'))).toEqual([])
     } finally {
@@ -694,87 +696,6 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 8080), Site).serve_forever()
       await rm(stateDir, { recursive: true, force: true })
     }
   }, 180_000)
-
-  test.runIf(process.env.DASHES_BROWSER_IMAGE)('a check asks the owner, and their tap clears it for the next run', async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), 'dashes-page-'))
-    const image = process.env.DASHES_BROWSER_IMAGE
-    const options = { stateDir, ...dockerOptions(), image, memoryMb: 2048, ...browserLimits }
-    const server = `
-import http.server
-BOX = b'<button style="width:600px;height:200px" onclick="document.cookie=\\'%s=ok;path=/\\';location.reload()">tick</button>'
-CONTENT = b'<p>%s deals</p>'
-class Site(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        jar = self.headers.get('Cookie') or ''
-        name = 'frame' if 'frame' in self.path else 'plain'
-        passed = name + '=ok' in jar
-        if self.path == '/box':
-            return self.reply(200, 'text/html', BOX % b'frame')
-        if passed:
-            return self.reply(200, 'text/html', b'<title>Deals</title>' + CONTENT % name.encode())
-        # A check page: the frame one has a box in a frame, the plain one only a box for a person.
-        frame = b'<iframe src="/box" style="width:600px;height:200px;border:0"></iframe><script>setTimeout(() => location.reload(), 1500)</script>' if name == 'frame' else (BOX % b'plain')
-        self.reply(200, 'text/html', b'<title>Just a moment...</title>' + frame)
-    def reply(self, status, kind, body):
-        self.send_response(status); self.send_header('content-type', kind); self.end_headers(); self.wfile.write(body)
-    def log_message(self, *args): pass
-http.server.ThreadingHTTPServer(('127.0.0.1', 8080), Site).serve_forever()
-`
-    const run = await new DockerWorkspace(options).open('browser')
-    const page = new URL(run.page!).pathname
-    const at = (path: string) => `http://127.0.0.1:${new URL(run.page!).port}${page}${path}`
-    try {
-      await write(run, 'site.py', server)
-      // The site has to outlive the command, because the page is used after it returns.
-      expect(await shell(run, 'nohup python3 site.py >/dev/null 2>&1 & sleep 1; echo up')).toBe('up')
-
-      const asked = await run.execute({ op: 'shell', command: 'browse http://127.0.0.1:8080/plain' })
-      expect(asked.exitCode, asked.stderr).toBe(1)
-      expect(asked.stdout).toContain('This site wants to check that a person is there')
-      const link = /A page for the owner is open: (\S+)/.exec(asked.stdout)?.[1]
-      expect(link).toBeTruthy()
-
-      let view = await fetch(at('')).catch(() => undefined)
-      for (let i = 0; i < 20 && !view; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 250))
-        view = await fetch(at('')).catch(() => undefined)
-      }
-      const log = (await run.execute({ op: 'read', path: '.browser/handoff.log' })).stdout
-      expect(view?.status, log).toBe(200)
-      expect(await view!.text()).toContain('Done')
-      expect((await fetch(at('/nope'))).status).toBe(404)
-      const shot = await fetch(at('/shot'))
-      expect(shot.headers.get('content-type')).toBe('image/jpeg')
-      expect((await shot.arrayBuffer()).byteLength).toBeGreaterThan(1000)
-
-      // A tap is passed to the page at the same place, which is where the box is.
-      const tap = await fetch(at('/act'), { method: 'POST', body: JSON.stringify({ what: 'tap', x: 0.02, y: 0.03, size: 1440 }) })
-      expect((await tap.json()).note).toBe('')
-      let title = ''
-      for (let i = 0; i < 40 && title !== 'Deals'; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 250))
-        title = JSON.parse(await (await fetch(at('/state'))).text()).title
-      }
-      expect(title).toBe('Deals')
-
-      expect((await (await fetch(at('/act'), { method: 'POST', body: JSON.stringify({ what: 'done' }) })).json()).note).toContain('Saving')
-      for (let i = 0; i < 40; i++) {
-        const state = JSON.parse((await run.execute({ op: 'read', path: '.browser/handoff.json' })).stdout)
-        if (!state.pid) break
-        await new Promise((resolve) => setTimeout(resolve, 250))
-      }
-      expect((await run.execute({ op: 'read', path: '.browser/cleared.json' })).exitCode).toBe(0)
-      expect((await run.execute({ op: 'read', path: '.browser/cookies.json' })).stdout).toContain('plain')
-
-      // The page the owner got through is opened first, and no longer held back.
-      const after = await run.execute({ op: 'shell', command: 'browse http://127.0.0.1:8080/plain' })
-      expect(after.exitCode, after.stdout).toBe(0)
-      expect(after.stdout).toContain('plain deals')
-    } finally {
-      await run.cancel()
-      await rm(stateDir, { recursive: true, force: true })
-    }
-  }, 240_000)
 
   test('pictures go into a workspace and come back out unchanged', async () => {
     const stateDir = await mkdtemp(join(tmpdir(), 'dashes-pictures-'))
