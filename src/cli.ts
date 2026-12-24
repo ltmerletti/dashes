@@ -256,6 +256,8 @@ async function manageConnections(home: string, args: string[], signal: AbortSign
   if (!server)
     console.log(`Nobody has checked ${new URL(url).host} for Dashes. Only go on if it belongs to the company whose account you want to connect.`)
 
+  const about = server?.about ?? (await ask('What is it for, in a few words?', { signal, fallback: name }))
+
   let access: Connection['access']
   if (values.key) access = await ask('Key:', { hidden: true, signal })
   else {
@@ -288,7 +290,7 @@ async function manageConnections(home: string, args: string[], signal: AbortSign
   const allowed = wanted ?? tools.filter(reads).map(({ name }) => name)
   if (!allowed.length)
     throw new Usage(`${name} does not say which of its tools only read, so choose some with --tools: ${tools.map(({ name }) => name).join(', ')}`)
-  connections.save(name, { url, about: server?.about ?? (await ask('What is it for, in a few words?', { signal, fallback: name })), tools: allowed, access })
+  connections.save(name, { url, about, tools: allowed, access })
   console.log(`\nConnected. Jobs that need ${name} can use ${allowed.join(', ')}.`)
   if (!wanted && allowed.length < tools.length)
     console.log(`Left out because they can change something: ${tools.filter((tool) => !reads(tool)).map(({ name }) => name).join(', ')}`)

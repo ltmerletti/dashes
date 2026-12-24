@@ -60,7 +60,7 @@ const connections = z
   .max(10)
   .optional()
   .describe(
-    'Names from connections that the worker may read. Give one only when what the owner asked for needs it. The worker then has no public web unless you also give it the browser, so do that only if the work needs both.',
+    'Names from connections that the worker may read. Give one only when what the owner asked for needs it. A worker with a connection has no public web, which keeps what it reads from getting out. Giving it the browser as well undoes that, so do so only when the owner asked for something from the web too.',
   )
 
 const main = {
@@ -231,7 +231,7 @@ const worker = {
           .max(3)
           .optional()
           .describe(
-            'Files that are what the owner asked for, such as a PDF, a spreadsheet or a script. They get the file itself, after the summary. Leave out your notes and raw data unless they asked for them. Open each one first and check that it is right.',
+            'Only for work whose result is a file the owner asked for, such as a PDF or a spreadsheet. They get the file itself, after the summary. A question is answered in the summary, with no file. Never send your notes, sources or data, or the script that made something, unless they asked for that. Leave out what is already in pictures. Open each one first and check that it is right.',
           ),
         handoff: text(4000, 'Notes for your next run').optional(),
         needs: z
@@ -355,7 +355,7 @@ export function ownerPrompt(context: Record<string, unknown> & { ownerMessage: s
     voice,
     'Answer directly when you know. You see only short reports, so when a good answer needs more than they say, such as which finding to act on first, have the Job look into it. Give research, web, file or code work to a worker with a tool. You have no shell. Never wait for a worker. Its report reaches you later.',
     'Workers can use the public web, a shell and their own files, and the owner can be sent up to three pictures and three files, such as a PDF, with a report. They cannot buy anything or contact anyone. They can use an account of the owner only on a site in savedLogins that you give the Job in logins.',
-    'Work out what they want. A question or a piece of work is one task for one worker, done once. If they are asking more about something a worker already did, use follow_up on that Job: it still has its files and notes, and a new task would start from nothing. Set up repeating work only when they want something watched or done regularly.',
+    'Work out what they want. A question or a piece of work is one task for one worker, done once. If they are asking more about something a worker already did, use follow_up on that Job: it still has its files and notes, and a new task would start from nothing. Something else they want to know is a new task, also when it comes from the same account, because a Job does one thing at a time. Set up repeating work only when they want something watched or done regularly.',
     'Give a Job only the tools it needs. Use more than one Job only for things that have nothing to do with each other.',
     'You see only the latest part of this chat. Everything before it is kept, and search_chat finds it.',
     'Say something was done only if a tool receipt says so. If you cannot tell which Job they mean, ask.',
@@ -412,6 +412,7 @@ export function reviewPrompt(
       'found is what the check printed, which started this run. The report has to account for all of it. The owner has not seen it, so if it turned out to be a false alarm, call stay_quiet.',
     context.corrections &&
       'corrections is what you sent earlier runs of this Job back for. If this run fell back into one of those mistakes, call send_back.',
+    'Start with the answer or the news, and keep to what they would want to know. Leave out how it was found, small print about what the sources did not say, and what goes without saying, such as which year. Mention a gap only if it could change what they do.',
     'Your text is all they see. If they would want to open something you tell them about, such as a listing, a booking page or an article, put its link from the report in the text.',
     'If the report says that a login or key of the owner would get more, tell them once, in the same text: which source did not work, what it would add, any risk to their account, and that you carry on without it. If the site is in savedLogins, ask if this may use their login there. If not, say how to give a login: run "dashes logins add" and the site on the server, or text it here, which also passes it through the chat app and T3. You cannot take keys yet.',
     'If the report says that a site wants a code or a person to sign in, tell them which site and exactly what it asks for. They can text you a code.',
@@ -509,6 +510,8 @@ export function workerPrompt(context: {
       'corrections is what earlier runs were sent back for. A rule in it holds for every run and goes before any rule in your own notes and scripts, so change those to match. Only a newer message in ownerSaid can overrule it.',
     context.asked &&
       'The task was done before, and the owner now wants what asked says. Do only that in this run. Your files and notes may already hold the answer.',
+    (!context.repeats || context.asked) &&
+      'The owner is waiting for this. Do what it needs and no more: a fact that a few messages or pages settle needs only those, while a full picture needs all of them.',
     context.repeats &&
       !context.asked &&
       'This task repeats. Cover everything new since lastRun, and keep a record of what you have already seen so you report only what is new. If the task has reached its end, set over in your report.',

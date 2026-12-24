@@ -76,6 +76,28 @@ What is still possible:
 
 Logins are in `logins.json` in the state folder, readable only by the user Dashes runs as. They are not encrypted, like the other secrets there. Removing one does not end sessions that Jobs already have.
 
+## Connections
+
+A Job can read the owner's email, calendar and other accounts through MCP servers that the companies run themselves. `src/connections/known.ts` is the list of checked ones. For each, the company's documentation names the address, the sign-in is on the company's own domain, and the sign-in asks for reading only where there is such a choice. To add one, check the same things.
+
+If the owner asks for something that is not connected, the main agent calls `find_connection`. It looks in that list first and then in the public MCP registry, where it only takes servers that are on the domain of the publisher and reached over HTTPS. Packages are never offered, because those would run someone's code on the server.
+
+How it works:
+
+1. `dashes connections add` signs in with OAuth and PKCE, or takes a key with `--key`. The token goes in `connections.json` in the state folder, readable only by the user Dashes runs as.
+2. Only tools that the server marks with `readOnlyHint` are allowed, unless the owner picks others with `--tools`.
+3. When a run with connections starts, Dashes starts `mcp --serve` in its container with `docker exec` and keeps its input and output. `mcp gmail TOOL JSON` in the container asks it through `/tmp/dashes-mcp.sock`.
+4. Dashes checks that the Job has that connection and that the tool is allowed, calls the server itself and sends back the answer. The container never holds the token. Quick checks work the same way.
+
+A run with a connection gets a container without any way to the web, unless the Job also has the browser. An email can hold text written to steer an agent. The worker is told to treat it as information, and if it is fooled anyway it has nowhere to send anything.
+
+What is still possible:
+
+- **The model sees it.** What a Job reads goes to the model provider, and into T3's history.
+- **The report.** A fooled worker could still write something wrong in its report. The main agent reads that before the owner does.
+- **Both at once.** A Job with a connection and the browser can send out what it read. The main agent is told to do this only when the owner asked for something from the web too.
+- **`readOnlyHint` is the company's word.** For a server that is not on the list, check its tools before relying on it.
+
 ## Run tests
 
 Offline unit tests:
