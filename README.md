@@ -34,11 +34,12 @@ To chat in the terminal:
 node dist/cli.js chat
 ```
 
-To use Telegram, create a bot with @BotFather, then run these. Dashes only answers while `run` is going, so start it with systemd or in tmux.
+To use Telegram, create a bot with @BotFather, then run these. `service install` keeps Dashes running in the background and starts it at boot. `health` checks on it.
 
 ```sh
 node dist/cli.js pair
-node dist/cli.js run
+node dist/cli.js service install
+node dist/cli.js health
 ```
 
 `node dist/cli.js demo` runs a scripted example without T3 or Docker.
