@@ -19,6 +19,8 @@ export interface Check {
   error: string | null
   /** 1 from when its output is noted until its files are known to be saved. */
   unsaved: number
+  /** Full agent runs it still has to come through without missing anything, before it takes their place. */
+  trial: number
 }
 
 /** The shortest time between two checks, in seconds. */
@@ -26,6 +28,7 @@ export const CHECK_SECONDS = 60
 export const MAX_CHECKS = 2
 /** Failed checks in a row before an agent has to repair it. */
 const MAX_FAILURES = 3
+export const TRIAL_RUNS = 3
 const DAY = 24 * 60 * 60_000
 
 export const broken = (check: Check) => check.failures >= MAX_FAILURES
@@ -46,6 +49,7 @@ export class Checks {
     private readonly timezone: string,
     /** The longest wait after a failed check, in seconds. */
     private readonly retrySeconds: number,
+    private readonly trialRuns = TRIAL_RUNS,
   ) {}
 
   of(job: number) {
@@ -69,7 +73,7 @@ export class Checks {
   /** Whether the Job's next scheduled run needs an agent, although it may have a check. */
   needsAgent(job: Job, next: number) {
     const check = this.of(job.id)
-    if (!check || broken(check) || job.failures > 0 || (job.found && !check.unsaved)) return true
+    if (!check || check.trial > 0 || broken(check) || job.failures > 0 || (job.found && !check.unsaved)) return true
     const full = this.store.one<{ at: number | null }>(
       "SELECT max(finished) AS at FROM turns WHERE job=? AND kind='worker' AND status='done' AND body='' AND found IS NULL",
       job.id,
@@ -94,17 +98,23 @@ export class Checks {
     return nextRun(schedule, every ? now : job.due, now, this.timezone)
   }
 
-  /** Puts a new check in place of the old one. */
+  /** Puts a new check in place of the old one. It has to prove itself again. */
   save(job: Job, command: string, rule: string, every: number | null) {
     this.store.exec(
-      'INSERT OR REPLACE INTO checks(job,command,rule,every,due,since) VALUES (?,?,?,?,?,?)',
+      'INSERT OR REPLACE INTO checks(job,command,rule,every,due,since,trial) VALUES (?,?,?,?,?,?,?)',
       job.id,
       command,
       rule,
       every,
       this.next(job, every),
       this.now(),
+      this.trialRuns,
     )
+  }
+
+  /** An agent did all of the work next to the check, and the check had missed nothing. */
+  passed(job: number) {
+    this.store.exec('UPDATE checks SET trial=max(0,trial-1) WHERE job=?', job)
   }
 
   drop(job: number) {
@@ -161,6 +171,7 @@ export class Checks {
   /** For the owner, like "checked 58 times without an agent since 9:00 AM, last at 2:20 PM". */
   summary(check: Check) {
     if (broken(check)) return 'its quick check broke, so an agent does the work until that is fixed'
+    if (check.trial) return 'has a new quick check, and an agent still does every run to see that it misses nothing'
     if (!check.last) return 'has a quick check that runs without an agent'
     const [since, last] = [check.since, check.last].map((at) =>
       friendlyTime(at, this.now(), this.timezone).replace('today at ', ''),

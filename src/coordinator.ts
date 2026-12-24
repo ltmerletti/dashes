@@ -66,6 +66,8 @@ export interface CoordinatorOptions {
   helpers?: boolean
   /** Main turns before the conversation moves to a new thread. */
   maxMainTurns?: number
+  /** Full agent runs next to a new check before it takes their place. */
+  checkTrialRuns?: number
   spendingLimits?: SpendingLimits
   /** Keeps limits the owner changed for the next start. */
   saveSpendingLimits?: (limits: SpendingLimits) => void
@@ -266,7 +268,7 @@ export class Coordinator {
     this.logins = options.logins
     this.chat = options.channelName === 'telegram' ? 'Telegram and T3' : 'T3'
     this.offsetKey = options.channelName ? `offset:${options.channelName}` : 'offset'
-    this.checks = new Checks(store, this.now, this.timezone, this.minIntervalSeconds)
+    this.checks = new Checks(store, this.now, this.timezone, this.minIntervalSeconds, options.checkTrialRuns)
     localTime(0, this.timezone) // Fail now rather than on the first message if the name is wrong.
     this.transact(() => {
       const cutOff = store.one("SELECT 1 FROM outbox WHERE status='sending'")
@@ -1579,7 +1581,14 @@ export class Coordinator {
   }
 
   /** Refuses a check that cannot run, and says how often a good one will. */
-  private checkPace(turn: Turn, { check }: Report) {
+  private checkPace(turn: Turn, { check, check_missed: missed, drop_check: drop, outcome }: Report) {
+    const old = this.checks.of(turn.job!)
+    if (old && this.comparesCheck(turn, old) && outcome !== 'blocked' && !drop) {
+      if (!missed)
+        throw new Refusal('Compare your work with the check and say in check_missed what it missed. Give an empty list if it missed nothing. Then call finish again.')
+      if (missed.length && (!check || check.command === old.command))
+        throw new Refusal('The check missed something, so it cannot stay as it is. Give one that catches it, or set drop_check so an agent does every run. If you changed the script but not the command, give it a new name. Then call finish again.')
+    }
     if (!check) return undefined
     const job = this.store.job(turn.job!)!
     if (!job.schedule) throw new Refusal('This task does not repeat, so leave check out and call finish again.')
@@ -1748,8 +1757,13 @@ export class Coordinator {
       db.queue('review', '', { job, report: turn.id })
   }
 
+  /** Whether this is a run of the whole task next to a check that works, and not one that the check started. */
+  private comparesCheck(turn: Turn, check: Check) {
+    return !turn.body && !broken(check) && !this.store.one('SELECT 1 FROM turns WHERE id=? AND found IS NOT NULL', turn.id)
+  }
+
   /** Settles the Job's check after an agent run. Returns whether there is one that nobody has looked at. */
-  private keepCheck(turn: Turn, job: Job, { outcome, check, drop_check }: Report) {
+  private keepCheck(turn: Turn, job: Job, { outcome, check, check_missed, drop_check }: Report) {
     const db = this.store
     const old = this.checks.of(job.id)
     // A question or a blocked run leaves what the check found for the next run.
@@ -1759,11 +1773,14 @@ export class Coordinator {
     } else if (turn.body && job.found && !old?.unsaved) {
       db.exec('UPDATE jobs SET retry_at=? WHERE id=?', this.now(), job.id)
     }
+    if (old && this.comparesCheck(turn, old) && check_missed?.length === 0) this.checks.passed(job.id)
     if (drop_check) this.checks.drop(job.id)
     if (!check) return false
     const every = this.checks.pace(job, check.every && parseEvery(check.every) || undefined)
-    this.checks.save(job, check.command, check.rule, every)
-    return old?.command !== check.command || old.rule !== check.rule || old.every !== every
+    const same = old?.command === check.command && old.rule === check.rule && old.every === every
+    // Giving the same one again must not start its trial over, unless it had broken.
+    if (!same || broken(old)) this.checks.save(job, check.command, check.rule, every)
+    return !same
   }
 
   /** When the newest run that got a review ended, before a given one. A review that came to nothing does not count. */

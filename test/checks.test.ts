@@ -16,8 +16,8 @@ afterEach(async () => {
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
-const quiet = { outcome: 'quiet', summary: 'Nothing new', evidence: 'Read the list', closest: 'Any new row. None' }
-const news = { outcome: 'result', summary: 'Row 12 is new', evidence: 'Read it' }
+const quiet = { outcome: 'quiet', summary: 'Nothing new', evidence: 'Read the list', closest: 'Any new row. None', check_missed: [] }
+const news = { outcome: 'result', summary: 'Row 12 is new', evidence: 'Read it', check_missed: [] }
 const check = { command: 'python3 check.py', rule: 'Prints rows that are not in seen.json' }
 const nothing = { exitCode: 0, stdout: '', stderr: '' }
 const prints = (stdout: string) => ({ ...nothing, stdout })
@@ -88,6 +88,7 @@ function setup(parts: Parts, options: CoordinatorOptions & { db?: Store; now?: (
     timezone: 'America/New_York',
     quietHours: null,
     retryDelaysMs: [MINUTE, 10 * MINUTE],
+    checkTrialRuns: 0,
     ...options,
     now: () => now,
   })
@@ -121,6 +122,61 @@ const once = (then: unknown = quiet) => {
   let first = true
   return () => (first ? ((first = false), { ...quiet, check }) : then)
 }
+
+describe('a new check', () => {
+  it('takes over only after three full runs that say it missed nothing', async () => {
+    const s = setup({ worker: once() }, { checkTrialRuns: undefined })
+    await s.ask('watch')
+    for (let i = 0; i < 3; i++) await s.advance(5 * MINUTE)
+    expect(s.runs()).toHaveLength(4)
+    expect(s.runs()[1]!.prompt).toContain('check_missed')
+    expect(s.checks).not.toHaveBeenCalled()
+    for (let i = 0; i < 3; i++) await s.advance(5 * MINUTE)
+    expect(s.runs()).toHaveLength(4)
+    expect(s.checks).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not start over when the worker gives the same one again', async () => {
+    const s = setup({ worker: () => ({ ...quiet, check }) }, { checkTrialRuns: 1 })
+    await s.ask('watch')
+    await s.advance(5 * MINUTE)
+    await s.advance(5 * MINUTE)
+    expect(s.runs()).toHaveLength(2)
+    expect(s.checks).toHaveBeenCalledTimes(1)
+  })
+
+  it('has to be put right or dropped once it missed something', async () => {
+    const refused: string[] = []
+    const better = { ...check, command: 'python3 check2.py' }
+    let run = 0
+    const s = setup(
+      {
+        async worker({ call }) {
+          if (++run !== 3) return run === 1 ? { ...quiet, check } : quiet
+          const attempt = (report: Context) => call('finish', report).catch((error: Error) => refused.push(error.message))
+          await attempt({ ...news, check_missed: undefined })
+          await attempt({ ...news, check_missed: ['Row 12 was on the second page'] })
+          await attempt({ ...news, check_missed: ['Row 12 was on the second page'], check })
+          return { ...news, check_missed: ['Row 12 was on the second page'], check: better }
+        },
+      },
+      { checkTrialRuns: 2 },
+    )
+    await s.ask('watch')
+    await s.advance(5 * MINUTE)
+    await s.advance(5 * MINUTE)
+    expect(refused).toHaveLength(3)
+    expect(refused[0]).toContain('say in check_missed')
+    expect(refused[1]).toContain('cannot stay as it is')
+    expect(saved(s)).toMatchObject({ command: better.command, trial: 2 })
+    await s.advance(5 * MINUTE)
+    await s.advance(5 * MINUTE)
+    expect(s.runs()).toHaveLength(5)
+    await s.advance(5 * MINUTE)
+    expect(s.runs()).toHaveLength(5)
+    expect(s.checks.mock.calls).toEqual([[better.command, expect.anything(), '1']])
+  })
+})
 
 describe('a quick check', () => {
   it('goes on at a spending limit, and what it finds waits for the next day', async () => {
