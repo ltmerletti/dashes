@@ -30,6 +30,8 @@ export interface Channel {
   send(text: string, signal: AbortSignal, picture?: Picture): Promise<{ messageId: string }>
   /** Deletes a message of the owner, if the channel can. */
   remove?(messageId: string, signal: AbortSignal): Promise<void>
+  /** Whether the owner wrote a message after one of ours. One that was held up can come in later than it was written. */
+  follows?(theirs: string, ours: string): boolean
 }
 
 /** A tool Dashes gives the agent. The set for each role is fixed when the service starts. */
@@ -46,6 +48,12 @@ export interface ToolSpec {
  * message that says how to fix it.
  */
 export type ToolHandler = (name: string, args: unknown) => Promise<string | Picture>
+
+/**
+ * Hears of a call by a worker that would change something in an account of the owner. It has not been made.
+ * Returns what the worker is told, or throws to refuse it.
+ */
+export type ChangeHandler = (connection: string, tool: string, args: Record<string, unknown>) => string
 
 /** Extras a Job can be given on top of a shell. */
 export type WorkerTool = 'browser'
@@ -111,11 +119,13 @@ export interface CheckResult {
 }
 
 export interface AgentRuntime {
-  /** `onTool` is only called while the turn is running. */
-  run(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult>
+  /** Both handlers are only called while the turn is running. */
+  run(input: TurnInput, signal: AbortSignal, onTool: ToolHandler, onChange?: ChangeHandler): Promise<TurnResult>
   /** Runs one command in a Job's sandbox, without an agent. */
   check(
     input: { jobId: string; tools: WorkerTool[]; connections?: string[]; command: string },
     signal: AbortSignal,
   ): Promise<CheckResult>
+  /** Deletes the files of a Job. Rejects while a run still has them. */
+  forget(jobId: string): Promise<void>
 }

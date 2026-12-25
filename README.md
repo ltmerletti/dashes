@@ -74,6 +74,8 @@ You can send photos over Telegram, and jobs can send back photos and files up to
 
 A reminder can repeat until you answer: "remind me to take the bread out at 10, and again every 5 minutes until I reply". Anything you text counts as an answer.
 
+Tell it something about yourself that stays true, such as an allergy, where you live or how you like your reports, and it takes that into account from then on. You can ask what it knows about you, correct it, or tell it to forget something.
+
 After 40 turns the main agent writes itself a short summary and starts a new T3 thread with that, the last 8 messages and the list of jobs. It can still search everything you two have texted, which Dashes keeps in its own database.
 
 Quiet hours, the model, the time limit and the spending and request limits are set in `~/.local/state/dashes/config.json`.
@@ -99,17 +101,41 @@ tailscale serve --bg --https=443 --set-path=/dashes http://127.0.0.1:3774
 
 Only your own devices can open it. Without it you still get a link, but the last page doesn't load, and you send its address to Dashes instead.
 
+### Sending and changing things
+
+Where the sign-in offers the choice, as with Google, Dashes starts out only reading. Ask for more and it sends you a link to allow that:
+
+> **You:** reply to bea that tuesday works
+> **Dashes:** I can only read your Gmail so far. Sign in once more with the link that follows, and allow sending.
+> **You:** *sign in*
+> **Dashes:** reply in gmail
+> body: Hi Bea, Tuesday at 3 works for me. See you then!
+>
+> OK to do this?
+> **You:** yes
+> **Dashes:** Sent.
+
+An agent can only prepare a message, an event or a deletion. Dashes itself shows you every word of it, and makes that exact call once you have said yes. If you want something changed, say so and you get a new version to look at.
+
+A repeating job can do it without asking each time if you told it to: "whenever I get marketing emails, reply unsubscribe unless they look like scams". That is limited to 20 a day, and `/status 3` shows what job 3 did.
+
+Google also asks a question of its own before most changes. Dashes passes it on, and you can choose to always allow it.
+
+"Disconnect my gmail" removes the sign-in, stops the jobs that use it, and deletes what they saved from it.
+
+### More about connections
+
 When an account is used for the first time, an agent also writes a small script for it that finds the answer to most questions in one step. It takes a few minutes, next to the other work. Later jobs start with that script.
 
 You can also do this on the server:
 
 ```sh
 node dist/cli.js connections                 # list what is connected, and what you can add
-node dist/cli.js connections add gmail       # or: add NAME URL, for any MCP server
+node dist/cli.js connections add gmail       # or: add NAME URL, for any MCP server. --change lets it send and change things
 node dist/cli.js connections remove gmail
 ```
 
-Jobs can only use the tools that the company marks as reading, so they can't send or delete anything. `--tools a,b` picks others. A job that reads an account has no access to the web, so an email that tries to talk it into sending your data somewhere gets nowhere. The exception is a job that needs both, which you'd have to ask for. What a job reads does go to the model you use. [More on how this works](docs/workspace.md#connections).
+A job that reads an account has no access to the web, so an email that tries to talk it into sending your data somewhere gets nowhere. The exception is a job that needs both, which you'd have to ask for. What a job reads does go to the model you use. [More on how this works](docs/workspace.md#connections).
 
 ## Logins
 
@@ -156,6 +182,7 @@ Other planned work is in the [roadmap](ROADMAP.md).
 ```sh
 npm run check
 npm test
+npm run trial -- --opencode PATH --model ID    # fixed conversations with a real model
 ```
 
-[docs/testing.md](docs/testing.md) covers the Docker and Pi tests. The code starts at [src/coordinator.ts](src/coordinator.ts). There are more notes on [T3](docs/t3.md), [Telegram](docs/telegram.md) and [the sandbox](docs/workspace.md).
+[docs/testing.md](docs/testing.md) covers the trial and the Docker and Pi tests. The code starts at [src/coordinator.ts](src/coordinator.ts). There are more notes on [T3](docs/t3.md), [Telegram](docs/telegram.md) and [the sandbox](docs/workspace.md).

@@ -310,6 +310,17 @@ test('restores only the checkpoint explicitly promoted by the controller and log
   expect(snapshots).toBe(1)
 })
 
+test('deletes the saved files of a Job, but not while a run has them open', async () => {
+  const { workspace, stateDir } = await harness(async (args) => (args.at(-1) === 'snapshot' ? ok('mail') : ok()))
+  const run = await workspace.open('job')
+  await expect(workspace.forget('job')).rejects.toThrow(/still open/)
+  await run.checkpoint()
+  await workspace.forget('job')
+  await expect(readFile(join(stateDir, 'job.tar'))).rejects.toMatchObject({ code: 'ENOENT' })
+  await workspace.forget('job')
+  await expect(workspace.forget('../job')).rejects.toThrow()
+})
+
 test('does not publish a staged checkpoint if container removal fails', async () => {
   let down = true
   const { workspace, stateDir } = await harness(async (args) => {

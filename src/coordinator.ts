@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { Changes, nameChange, nameFully, showChange, showQuestion, tooLong, type Change } from './changes.js'
 import { addFound, broken, CHECK_SECONDS, Checks, dayPasses, MAX_CHECKS, type Check } from './checks.js'
 import {
   OFFSET_LIFETIME_MS,
   type AgentRuntime,
+  type ChangeHandler,
   type Channel,
   type Inbound,
   type LoginGrant,
@@ -80,7 +82,7 @@ export interface CoordinatorOptions {
   /** The logins the owner saved. */
   logins?: Logins
   /** The accounts and apps they connected. */
-  connections?: Pick<Connections, 'list' | 'commands' | 'remove'>
+  connections?: Pick<Connections, 'list' | 'commands' | 'changes' | 'change' | 'remove'>
   /** Signs in to new ones from the chat. */
   connector?: Pick<Connector, 'start' | 'paste'>
 }
@@ -111,8 +113,10 @@ interface Made {
   secrets?: string[]
   /** Texts from Dashes itself that go out after the message of the agent. */
   after?: string[]
+  /** The next turn starts a new thread, because this one has seen what the owner wants gone. */
+  leave?: boolean
 }
-interface Change {
+interface Edit {
   name?: string
   objective?: string
   schedule?: Schedule
@@ -122,6 +126,7 @@ interface Change {
   tools?: WorkerTool[]
   connections?: string[]
   logins?: string[]
+  may?: string | null
 }
 /** What a new Job consists of. */
 interface Work {
@@ -135,6 +140,7 @@ interface Work {
   urgent?: boolean
   reminder?: boolean
   again?: Job['again']
+  may?: string | null
 }
 /** What a yes or no from the owner would settle: texts that may be lost, a stuck chat turn, or a Job. */
 type Question = 'texts' | 'chat' | `${number}`
@@ -204,6 +210,29 @@ function conceal<T>(value: T, secrets: string[] = []): T {
   return value
 }
 
+/** Changes one run may prepare, and changes a Job may make in a day without asking each time. */
+const MAX_PREPARED = 20
+const MAX_RULED = 20
+/** How long the main agent waits to hear how a change went. After that the owner gets a text. */
+const CHANGE_WAIT_MS = 20_000
+/** Facts about the owner are in every prompt, so they have to stay few. */
+const MAX_ABOUT = 3000
+/** For comparing quotes. */
+const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+/** Whether someone wrote these words. One that is only an emoji has to be there as it is. */
+const wrote = (texts: string[], words: string) =>
+  texts.some((text) => (plain(words) ? ` ${plain(text)} `.includes(` ${plain(words)} `) : text.includes(words)))
+const outcomes: Record<Change['status'], string> = {
+  prepared: 'being prepared',
+  held: 'not done yet, and the owner has not seen it',
+  asked: 'the owner was asked and has not answered',
+  going: 'under way',
+  done: 'done',
+  refused: 'did not go through, so nothing changed',
+  unknown: 'nobody knows if it went through',
+  dropped: 'dropped',
+}
+
 /** How often the main agent may make the very same call in a row. */
 const MAX_SAME = 3
 
@@ -238,12 +267,17 @@ export class Coordinator {
   private readonly running = new Map<number, AbortController>()
   private readonly checking = new Map<number, AbortController>()
   private readonly checks: Checks
+  private readonly changes: Changes
+  /** The turn in which the owner wanted an account that needs an ID first. */
+  private readonly setups = new Map<string, number>()
   private readonly halt = new AbortController()
   /** The turn that was last told why a worker should not have an account and the web. */
   private warned?: number
   /** Connections that the main agent was told have no commands yet. */
   private readonly taught = new Set<string>()
   private readonly cancelled = new Set<number>()
+  /** Jobs whose files are being deleted. */
+  private readonly wiping = new Set<number>()
   private closed = false
   private fault: unknown
   private sendFailures = 0
@@ -264,7 +298,7 @@ export class Coordinator {
   private limits: SpendingLimits
   private readonly saveLimits: (limits: SpendingLimits) => void
   private readonly logins: Logins | undefined
-  private readonly connections: Pick<Connections, 'list' | 'commands' | 'remove'> | undefined
+  private readonly connections: CoordinatorOptions['connections']
   private readonly connector: Pick<Connector, 'start' | 'paste'> | undefined
   /** Addresses that find_connection gave, so that nothing an agent read somewhere else can be connected. */
   private readonly offered = new Set<string>()
@@ -295,11 +329,13 @@ export class Coordinator {
     this.chat = options.channelName === 'telegram' ? 'Telegram and T3' : 'T3'
     this.offsetKey = options.channelName ? `offset:${options.channelName}` : 'offset'
     this.checks = new Checks(store, this.now, this.timezone, this.minIntervalSeconds, options.checkTrialRuns)
+    this.changes = new Changes(store, this.now)
     localTime(0, this.timezone) // Fail now rather than on the first message if the name is wrong.
     this.transact(() => {
       const cutOff = store.one("SELECT 1 FROM outbox WHERE status='sending'")
       const turns = store.interrupted()
       if (cutOff) this.flagLost()
+      for (const change of this.changes.cutOff()) this.tell(this.unclear(change), { job: store.job(change.job), now: true })
       for (const turn of turns) {
         // T3 recognises the original request, so asking again picks up the same run instead of repeating it.
         const resumable = turn.input && !this.actions(turn.id).length
@@ -482,6 +518,7 @@ export class Coordinator {
     }
     if (action === 'retry' && db.resumePending(turn.id)) return 'OK, picking that up again.'
     db.exec("UPDATE turns SET status='skipped' WHERE id=?", turn.id)
+    if (turn.report) this.dropHeld(turn.report)
     if (turn.kind !== 'worker') {
       this.forgetThread()
       return turn.kind === 'owner'
@@ -516,6 +553,7 @@ export class Coordinator {
         throw new Refusal('It has been sent back enough. Tell the owner where it stands, or call stay_quiet.')
       if (tools.some((tool) => !job.tools.includes(tool)) && job.connections.length)
         throw new Refusal(`This Job reads ${job.connections.join(' and ')}, so only the owner can have it use the web as well. Leave tools out, or ask them.`)
+      this.dropHeld(turn.report!)
       const all = JSON.stringify([...new Set([...job.tools, ...tools])])
       const asked = this.asked(turn)
       // The worker may not write it down, so Dashes does. A question from the owner says nothing about later runs.
@@ -560,6 +598,7 @@ export class Coordinator {
   private invalidate({ id }: Job) {
     const db = this.store
     db.exec('UPDATE jobs SET revision=revision+1 WHERE id=?', id)
+    this.changes.drop(id, false)
     // A stuck review holds up the chat, and its thread may still be busy with it.
     if (db.one(`SELECT 1 FROM turns WHERE job=? AND kind='review' AND ${stuck}`, id)) this.forgetThread()
     db.exec(`UPDATE turns SET status='stale' WHERE job=? AND (status='queued' OR ${stuck})`, id)
@@ -570,7 +609,7 @@ export class Coordinator {
   }
 
   /** Edits a Job, or restarts a finished one. */
-  private apply(job: Job, change: Change, at?: number) {
+  private apply(job: Job, change: Edit, at?: number) {
     const db = this.store
     const now = this.now()
     const schedule = change.schedule ?? job.schedule
@@ -594,14 +633,17 @@ export class Coordinator {
       due = owed ? this.firstRun(change.schedule, job.reminder) : nextRun(change.schedule, now, now, this.timezone)
     else if (owed) due = now
     db.exec(
-      `UPDATE jobs SET name=?,state=?,objective=?,tools=?,connections=?,logins=?,schedule=?,check_every=?,urgent=?,due=?,
+      `UPDATE jobs SET name=?,state=?,objective=?,tools=?,connections=?,left_connections=?,logins=?,may=?,schedule=?,check_every=?,urgent=?,due=?,
       failures=0,retry_at=NULL WHERE id=?`,
       change.name ?? job.name,
       job.state === 'paused' ? 'paused' : 'active',
       objective,
       tools,
       connections,
+      JSON.stringify([...new Set([...JSON.parse(job.left_connections), ...job.connections])]),
       JSON.stringify(logins),
+      // It was given for the work as it was.
+      change.may === undefined ? (rewritten ? null : job.may) : change.may,
       schedule && JSON.stringify(schedule),
       change.schedule ? (change.checkEvery ?? null) : job.check_every,
       Number(change.urgent ?? job.urgent),
@@ -627,7 +669,7 @@ export class Coordinator {
       if (past.length >= MAX_ACTIONS)
         throw new Refusal('That is enough changes for one message. Reply to the owner now.')
       const { receipt, note, job } = this.perform(call, turn.id)
-      if (job !== undefined) this.store.exec('INSERT OR IGNORE INTO asks(job,turn) VALUES (?,?)', job, turn.id)
+      if (job !== undefined) this.store.exec('INSERT OR IGNORE INTO asks(job,turn) VALUES (?,?)', job, turn.cause ?? turn.id)
       this.store.exec(
         'INSERT INTO actions(turn,call,receipt,note) VALUES (?,?,?,?)',
         turn.id,
@@ -698,7 +740,7 @@ export class Coordinator {
     if (!bare.length) return made
     for (const name of bare) this.taught.add(name)
     const task = (name: string) =>
-      `Make a command for ${name} that later Jobs can use for any question about what is in there. Learn its tools by using them, then follow what \`mcp ${name} --save\` says.`
+      `Make a command for ${name} that later Jobs can use for any question about what is in there. It only reads. Learn its tools by using them, then follow what \`mcp ${name} --save\` says.`
     const lesson = `Nobody has made commands for ${bare.join(' and ')} yet, so every worker needs many steps there. Also call start_task ${bare.map((name) => `with connections ["${name}"], name "Commands for ${name}" and task "${task(name)}"`).join(', and again ')}. Give the task word for word and add nothing, also not what the owner wants now. Leave this out of your text to them.`
     return { ...made, receipt: `${made.receipt} ${lesson}` }
   }
@@ -749,21 +791,24 @@ export class Coordinator {
 
   private async connectAccount(
     turn: Turn,
-    { name, url, client_id: id, client_secret: secret }: { name: string; url?: string; client_id?: string; client_secret?: string },
+    { name, url, client_id: id, client_secret: secret, change }: Extract<MainCall, { name: 'connect_account' }>['args'],
     made: Made,
   ) {
     if (!this.connector) throw new Refusal('Accounts cannot be connected from this chat.')
     if (!connectionName.safeParse(name).success) throw new Refusal('Name it with small letters, digits and dashes, like work-mail.')
     if (url && !this.offered.has(url)) throw new Refusal('Only an address that find_connection gave can be connected. Call that first.')
+    // What they wanted it for can be some messages back.
+    const cause = (id ? this.setups.get(name) : undefined) ?? turn.cause ?? turn.id
     const messages = secret ? this.store.forget(turn.id, secret, '[secret]') : []
     const started = await this.connector
-      .start(name, { url, id, secret }, (error) => this.signedIn(name, error))
+      .start(name, { url, id, secret, change }, (error) => this.signedIn(name, cause, error))
       .catch((error: unknown) => {
         const why = error instanceof Error ? error.message : 'something went wrong'
         throw new Refusal(`The sign-in could not start: ${why}. If ${name} is not a name from find_connection, call that first.`)
       })
     const removed = await this.removeMessages(messages)
     if ('steps' in started) {
+      this.setups.set(name, cause)
       made.after = [`${started.steps}\n\nThen send me both here. I'll save the secret and delete your message.`]
       return `Dashes texts the owner the steps right after your message, word for word. So only say, in a line, that ${name} needs a small setup once and that the steps follow.`
     }
@@ -775,12 +820,268 @@ export class Coordinator {
   }
 
   /** The owner came back from the sign-in page, so the main agent carries on with what they wanted. */
-  private signedIn(name: string, error?: string) {
+  private signedIn(name: string, cause: number, error?: string) {
     this.transact(() => {
+      if (!error) this.setups.delete(name)
       if (error) this.tell(`Signing in to ${name} didn't work: ${error}. Want me to send you a new link?`, { now: true })
-      else this.store.queue('owner', `I signed in to ${name}.`)
+      else this.store.queue('owner', `I signed in to ${name}.`, { cause }) // It has no message, so it can never count as a yes.
     })
     this.tick()
+  }
+
+  /** Keeps a call that a worker wants to make in an account of the owner. Nothing is sent from here. */
+  private prepare(turn: Turn, connection: string, tool: string, args: Record<string, unknown>): string {
+    return this.transact(() => {
+      const job = this.store.job(turn.job!)!
+      if (!this.current(turn)) throw new Refusal('This Job has changed since, so nothing was done.')
+      const call = { connection, tool, args }
+      const again = this.changes.same(job.id, call)
+      if (again?.turn === turn.id) return `It is already prepared as change ${again.id}.`
+      if (again && ['held', 'asked', 'going'].includes(again.status))
+        throw new Refusal(`The very same is waiting for the owner as change ${again.id}. Leave it at that.`)
+      if (this.changes.from(turn.id, 'prepared').length >= MAX_PREPARED)
+        throw new Refusal(`That is more than the owner can look at. Prepare at most ${MAX_PREPARED} in one run, and leave the rest for later.`)
+      if (tooLong(call)) throw new Refusal('That is too long to show to the owner. Make it shorter.')
+      const id = this.changes.prepare(job.id, turn.id, call)
+      const before =
+        again?.status === 'done'
+          ? ` The very same was already done on ${localTime(again.at, this.timezone)}, so make sure that it is wanted again.`
+          : again?.status === 'unknown'
+            ? ` The very same was tried on ${localTime(again.at, this.timezone)}, and nobody knows if it went through. Look in the account first, and leave this out if it is there.`
+            : ''
+      return `Prepared as change ${id}. It has not happened.${before} If it should go ahead, put ${id} in changes when you call finish.`
+    })
+  }
+
+  private checkChanges(turn: Turn, report: Report) {
+    const mine = this.changes.from(turn.id, 'prepared').map(({ id }) => id)
+    const strange = report.changes?.find((id) => !mine.includes(id))
+    if (strange) throw new Refusal(`You did not prepare change ${strange} in this run. ${mine.length ? `You prepared ${mine.join(', ')}.` : 'You prepared none.'} Call finish again.`)
+    if (mine.length && !report.changes) throw new Refusal(`You prepared changes ${mine.join(', ')}. Say in changes which of them should go ahead, or give an empty list. Then call finish again.`)
+  }
+
+  private shownChanges(changes: Change[], length = 600) {
+    if (!changes.length) return undefined
+    return changes.map((change) => ({
+      change: change.id,
+      job: change.job,
+      does: nameChange(change),
+      with: clip(JSON.stringify(change.args), length),
+      choices: change.status === 'asked' ? change.question?.choices : undefined,
+      status: change.status === 'asked' && change.seen === null ? 'on its way to the owner' : outcomes[change.status],
+      why: change.status === 'refused' ? clip(change.outcome ?? '', 300) : undefined,
+      prepared: localTime(change.at, this.timezone),
+    }))
+  }
+
+  /** Shows the owner what a run prepared, word for word, and asks. Dashes writes this, so no agent can leave anything out. */
+  private askAbout(report: number, about: { job?: Job; report: number | null; now?: boolean }) {
+    const held = this.changes.from(report, 'held')
+    held.forEach((change, i) => {
+      const question = i < held.length - 1 ? '' : held.length > 1 ? `\n\nOK to do these ${held.length}?` : '\n\nOK to do this?'
+      this.changes.set(change.id, 'asked')
+      this.tell(showChange(change) + question, { ...about, change: change.id })
+    })
+  }
+
+  private dropHeld(report: number) {
+    for (const { id } of this.changes.from(report, 'held')) this.changes.set(id, 'dropped')
+  }
+
+  private dropChanges(turn: Turn, ids: number[]): string {
+    const open = ids.map((id) => {
+      const change = this.changes.get(id)
+      const mine = change && (turn.kind === 'review' ? change.turn === turn.report && change.status === 'held' : change.status === 'asked')
+      if (!mine) throw new Refusal(change ? `Change ${id} is not waiting any more: ${outcomes[change.status]}.` : `There is no change ${id}.`)
+      return change
+    })
+    this.transact(() => open.forEach(({ id }) => this.changes.set(id, 'dropped')))
+    const note = `I won't do this: ${list.format(open.map(nameChange))}.`
+    return turn.kind === 'owner' ? this.noteAction(turn, { name: 'drop_change', args: { changes: ids } }, note, 'It is dropped.') : 'Dropped.'
+  }
+
+  /** What the owner lets a repeating Job do without asking. Only an owner turn can set it, so nothing a worker reads can. */
+  private allowed(turn: number, words?: string) {
+    if (!words) return null
+    // They may have said it before a question of the main agent, or before they had to sign in.
+    const said = this.store.rows<{ body: string }>("SELECT body FROM turns WHERE kind='owner' AND message IS NOT NULL AND id<=? ORDER BY id DESC LIMIT 10", turn)
+    if (plain(words).split(' ').length < 3 || !wrote(said.map(({ body }) => body), words))
+      throw new Refusal('Those are not words of the owner. Copy what they wrote for without_asking exactly, or leave it out, and Dashes asks them each time.')
+    return words
+  }
+
+  /**
+   * The only way anything in an account of the owner changes. It needs words the owner really wrote: either a
+   * message that came after they had seen the exact call, or an instruction that is kept with a repeating Job.
+   */
+  private async carryOut(turn: Turn, ids: number[], words = '', answer?: string): Promise<string> {
+    const ruled = turn.kind === 'review'
+    if (!ruled && turn.kind !== 'owner') throw new Refusal('Only the owner can decide this.')
+    const job = ruled ? this.store.job(turn.job!)! : undefined
+    const changes = [...new Set(ids)].map((id) => {
+      const change = this.changes.get(id)
+      if (!change || (ruled && change.turn !== turn.report)) throw new Refusal(`There is no change ${id} here.`)
+      if (change.status !== (ruled ? 'held' : 'asked')) throw new Refusal(`Change ${id} cannot be done now: ${outcomes[change.status]}.`)
+      return change
+    })
+    if (job) {
+      if (!this.current(turn)) throw new Refusal('This Job has changed since, so nothing was done.')
+      if (!job.schedule || !job.may) throw new Refusal('The owner did not let this Job change anything without asking. Say in a line what it is for, and Dashes asks them.')
+      if (this.changes.ruledSince(job.id, startOfDay(this.now(), this.timezone)) + changes.length > MAX_RULED)
+        throw new Refusal(`This Job has reached the ${MAX_RULED} changes a day it may make without asking. Say what these are for, and Dashes asks the owner.`)
+      if (changes.some((change) => this.changes.unsure(change)))
+        throw new Refusal('The very same was tried before, and nobody knows if it went through, so the owner has to decide. Say that in a line, and Dashes asks them.')
+    } else {
+      if (!turn.message || !words || !wrote([turn.body], words)) throw new Refusal('The owner did not write that in ownerMessage, so nothing was done.')
+      const unseen = changes.filter((change) => !this.answers(turn, change))
+      if (unseen.length) {
+        this.transact(() => {
+          for (const change of unseen) {
+            this.store.exec("UPDATE outbox SET status='queued',hold=0 WHERE change=? AND status IN ('queued','uncertain')", change.id)
+            if (!this.store.one("SELECT 1 FROM outbox WHERE change=? AND status IN ('queued','sending')", change.id))
+              this.tell(change.question ? showQuestion(change.connection, change.question) : `${showChange(change)}\n\nOK to do this?`, { change: change.id })
+          }
+        })
+        throw new Refusal(`The owner had not seen change ${unseen.map(({ id }) => id).join(' and ')} when they wrote that. Dashes shows it to them now, so say that you need their OK for it.`)
+      }
+    }
+    for (const { id, question } of changes)
+      if (question && !question.choices.some(({ value }) => value === answer))
+        throw new Refusal(`For change ${id}, give in answer what the owner picked: ${question.choices.map(({ value, label }) => `${value} (${label})`).join(', ')}.`)
+    const names = list.format(changes.map(nameChange))
+    const call = { name: 'carry_out', args: { changes: ids, words } }
+    this.transact(() => {
+      for (const { id } of changes) this.changes.start(id, ruled)
+      // If this turn is cut off, it must not start over.
+      if (!ruled) this.noteAction(turn, call, `I started this: ${names}.`, '')
+    })
+    // What the agent hears about in time it tells the owner itself. The rest they get from Dashes.
+    let late = false
+    const heard = () => !late && !!this.store.one("SELECT 1 FROM turns WHERE id=? AND status='running'", turn.id) && (!ruled || this.current(turn))
+    const ends: string[] = []
+    const tellEnds = () => ends.splice(0).forEach((end) => this.tell(end, { now: true }))
+    const work = (async () => {
+      const lines: string[] = []
+      for (const change of changes) {
+        if (ruled && (!this.current(turn) || !this.store.job(turn.job!)!.may)) {
+          this.changes.set(change.id, 'dropped')
+          continue
+        }
+        const { connection, tool, args, question } = change
+        const reply = await this.connections!.change(connection, tool, args, this.halt.signal, question ? { ...question, value: answer! } : undefined)
+        if ('question' in reply) {
+          this.transact(() => {
+            this.changes.ask(change.id, reply.question)
+            this.tell(showQuestion(connection, reply.question), { job: this.store.job(change.job), change: change.id, now: true })
+          })
+          lines.push(`Change ${change.id} has not happened yet, because ${connection} asks the owner itself first. Dashes texts them that question right now, so only say that there is one more thing to confirm.`)
+          continue
+        }
+        const { status, text } = reply
+        this.changes.set(change.id, status, clip(text, 2000))
+        const end = status === 'unknown' ? this.unclear(change) : status === 'done' ? `Done: ${nameFully(change)}` : `This didn't go through: ${nameFully(change)}\n\n${clip(text, 300)}`
+        ends.push(end)
+        if (!heard()) tellEnds()
+        lines.push(
+          status === 'done'
+            ? `Change ${change.id} is done.`
+            : status === 'refused'
+              ? `Change ${change.id} did not go through, so nothing changed: ${clip(text, 500)}`
+              : `Change ${change.id}: the server gave no clear answer, so nobody knows if it went through. Tell the owner just that, and never that it was sent. Do not have it prepared again. You can have follow_up look in the account whether it is there.`,
+        )
+      }
+      return lines.join('\n')
+    })()
+    this.track(work.then(() => undefined))
+    let timer: NodeJS.Timeout | number | undefined
+    const waited = new Promise<undefined>((done) => {
+      timer = setTimeout(done, CHANGE_WAIT_MS)
+    })
+    const receipt = await Promise.race([work, waited]).finally(() => clearTimeout(timer))
+    if (receipt === undefined) {
+      late = true
+      tellEnds()
+      return 'It is still going. Dashes texts the owner how it ended, so only say that it is under way.'
+    }
+    return ruled ? receipt : this.noteAction(turn, call, changes.map(({ id }) => this.changes.get(id)!).map((change) => `${nameChange(change)}: ${outcomes[change.status]}`).join('\n'), `\n${receipt}`)
+  }
+
+  /** Whether the owner wrote this after they had all of a change on their screen. */
+  private answers(turn: Turn, { id, seen }: Change) {
+    if (seen === null || seen >= turn.id) return false
+    const last = this.store.one<{ message_id: string }>("SELECT message_id FROM outbox WHERE change=? AND status='sent' ORDER BY id DESC LIMIT 1", id)
+    return !!last && (this.channel.follows?.(turn.message!, last.message_id) ?? true)
+  }
+
+  private unclear(change: Change) {
+    return `I got no clear answer when I tried this, so I can't tell if it went through: ${nameFully(change)}\n\nHave a look there before you ask me to do it again.`
+  }
+
+  private about() {
+    const facts = this.store.facts()
+    return facts.length ? facts.map(({ id, fact }) => ({ id, fact })) : undefined
+  }
+
+  /** The connections as the main agent sees them. */
+  private accounts() {
+    const all = Object.entries(this.connections?.list() ?? {})
+    if (!all.length) return this.connections && {}
+    return Object.fromEntries(all.map(([name, about]) => [name, `${about} (${this.connections!.changes(name).length ? 'can change things too, after asking' : 'can only read'})`]))
+  }
+
+  /** Forgets an account: the sign-in, the Jobs that used it, and what they read there. */
+  private disconnect(turn: Turn, name: string): string {
+    const receipt = this.transact(() => {
+      if (!this.connections?.remove(name)) throw new Refusal(`There is no connection called ${name}.`)
+      this.taught.delete(name)
+      const jobs = this.store.jobs(
+        `EXISTS (SELECT 1 FROM json_each(connections) WHERE value=?1) OR EXISTS (SELECT 1 FROM json_each(left_connections) WHERE value=?1)`,
+        name,
+      )
+      const open = jobs.filter(({ state, connections }) => (state === 'active' || state === 'paused') && connections.includes(name))
+      for (const job of open) this.control('stop', job.id)
+      for (const job of jobs) {
+        if (!open.includes(job)) this.invalidate(job)
+        this.changes.drop(job.id, true)
+      }
+      this.store.set('wipe', JSON.stringify([...new Set([...this.toWipe(), ...jobs.map(({ id }) => id)])]))
+      this.forgetThread()
+      const stopped = open.length ? ` I stopped ${list.format(open.map((job) => `"${nameOf(job)}"`))}.` : ''
+      return this.noteAction(
+        turn,
+        { name: 'disconnect_account', args: { name } },
+        `${name} is disconnected.${stopped}${jobs.length ? ' What my jobs saved from it is deleted.' : ''}`,
+        'Tell the owner that, and in one line that this chat, the threads in T3 and backups of up to four weeks still have what was read there, and that they can also remove Dashes in the settings of that account.',
+      )
+    })
+    this.wipeFiles()
+    return receipt
+  }
+
+  private toWipe(): number[] {
+    return JSON.parse(this.store.get('wipe') ?? '[]')
+  }
+
+  /** Deletes what is left of the Jobs of an account that was disconnected, once none of their runs has it open. */
+  wipeFiles() {
+    for (const id of this.toWipe()) {
+      if (this.running.has(id) || this.checking.has(id) || this.wiping.has(id)) continue
+      this.wiping.add(id)
+      this.track(
+        this.runtime
+          .forget(String(id))
+          .then(
+            () =>
+              this.transact(() => {
+                this.store.wipe(id)
+                this.store.set('wipe', JSON.stringify(this.toWipe().filter((other) => other !== id)))
+              }),
+            // Tried again after the next run or start.
+            () => undefined,
+          )
+          .finally(() => this.wiping.delete(id)),
+      )
+    }
   }
 
   /** Runs the Job again with a code that a site asked the owner for. */
@@ -860,17 +1161,17 @@ export class Coordinator {
             'Give every, like "4h", or times, like ["08:30"]. Use start_task for one-time work.',
           )
         const checkEvery = this.faster(call.args)
-        const id = this.create(turn, { ...call.args, schedule, checkEvery }, this.firstRun(schedule))
+        const id = this.create(turn, { ...call.args, schedule, checkEvery, may: this.allowed(turn, call.args.without_asking) }, this.firstRun(schedule))
         return this.teach(this.repeats(id), call.args.connections)
       }
       case 'change_job': {
-        const { job: id, name, task, tools, connections, logins, at: local, urgent } = call.args
+        const { job: id, name, task, tools, connections, logins, at: local, urgent, without_asking: may } = call.args
         const job = this.find(id)
         if (job.state === 'stopped') throw new Refusal(`Job ${id} is stopped. Set up a new one instead.`)
         if (job.reminder && (tools?.length || connections?.length || logins?.length)) throw new Refusal('A reminder is only a text, so it has no tools.')
         const schedule = this.cadence(call.args, job.reminder ? this.minIntervalSeconds : undefined)
         const at = this.when(local)
-        const change: Change = {
+        const change: Edit = {
           ...(name !== undefined && { name }),
           ...(task !== undefined && { objective: task }),
           ...(tools && { tools }),
@@ -878,14 +1179,19 @@ export class Coordinator {
           ...(logins && { logins: this.sites(logins) }),
           ...(schedule && { schedule, checkEvery: this.faster(call.args) }),
           ...(urgent !== undefined && { urgent }),
+          ...(may !== undefined && { may: this.allowed(turn, may) }),
         }
+        if (change.may && !schedule && !job.schedule) throw new Refusal('Only a repeating Job can change something without asking.')
         if (!Object.keys(change).length && at === undefined) throw new Refusal('Say what should change.')
         if (tools || connections || logins)
           this.keepApart(turn, withBrowser(tools ?? job.tools, change.logins ?? job.logins), connections ?? job.connections)
         if (schedule || job.schedule) {
           if (at !== undefined) throw new Refusal('at is only for one-time work. Use start_task for that.')
           this.apply(job, change)
-          return this.repeats(id)
+          const done = this.repeats(id)
+          if (job.may && may === undefined && !this.store.job(id)!.may)
+            done.receipt += ' It now asks the owner before it changes anything. If they still want it to do that without asking, call this again with without_asking.'
+          return done
         }
         if (job.reminder && job.state === 'finished')
           throw new Refusal(`Reminder ${id} was sent. Set up a new one instead.`)
@@ -941,12 +1247,30 @@ export class Coordinator {
         const note = `The limit for ${scope} is now ${say(limit)}. It was ${say(was)}.`
         return { receipt: `${note} Tell the owner both.`, note }
       }
+      case 'remember': {
+        const { fact, replaces = [] } = call.args
+        const old = db.facts()
+        const facts = old.filter(({ id }) => !replaces.includes(id))
+        const id = Math.max(0, ...old.map((known) => known.id)) + 1
+        facts.push({ id, fact, at: this.now() })
+        if (JSON.stringify(facts.map((known) => known.fact)).length > MAX_ABOUT)
+          throw new Refusal('aboutOwner is full. Put facts that belong together into one with replaces, or forget what no longer matters, and call again.')
+        db.set('about', JSON.stringify(facts))
+        return { receipt: `Kept as ${id}. A word or two about it is enough, next to your answer.`, note: `I'll remember this: ${fact}` }
+      }
+      case 'forget': {
+        const facts = db.facts()
+        const missing = call.args.facts.find((id) => !facts.some((known) => known.id === id))
+        if (missing) throw new Refusal(`There is no fact ${missing} in aboutOwner.`)
+        db.set('about', JSON.stringify(facts.filter(({ id }) => !call.args.facts.includes(id))))
+        return { receipt: 'Removed. The old messages about it are still in the chat.', note: 'I removed that from what I know about you.' }
+      }
       default:
         throw new Refusal(`${call.name} does not change anything.`)
     }
   }
 
-  private create(turn: number, { name, task, tools = [], connections = [], logins = [], schedule, checkEvery, urgent, reminder, again }: Work, due: number) {
+  private create(turn: number, { name, task, tools = [], connections = [], logins = [], schedule, checkEvery, urgent, reminder, again, may }: Work, due: number) {
     const db = this.store
     const { n } = db.one<{ n: number }>(
       "SELECT count(*) AS n FROM jobs WHERE state IN ('active','paused')",
@@ -956,7 +1280,7 @@ export class Coordinator {
     const sites = this.sites(logins)
     this.keepApart(turn, withBrowser(tools, sites), connections)
     const { lastInsertRowid } = db.exec(
-      "INSERT INTO jobs(name,objective,tools,connections,logins,state,schedule,check_every,urgent,reminder,again,due,wanted) VALUES (?,?,?,?,?,'active',?,?,?,?,?,?,?)",
+      "INSERT INTO jobs(name,objective,tools,connections,logins,state,schedule,check_every,urgent,reminder,again,may,due,wanted) VALUES (?,?,?,?,?,'active',?,?,?,?,?,?,?,?)",
       name,
       task,
       JSON.stringify(withBrowser(tools, sites)),
@@ -967,6 +1291,7 @@ export class Coordinator {
       Number(!!urgent),
       Number(!!reminder),
       again ? JSON.stringify(again) : null,
+      may ?? null,
       due,
       Number(due <= this.now()),
     )
@@ -1090,6 +1415,13 @@ export class Coordinator {
     if (id) {
       const worked = this.lastSuccess(id)
       if (worked) lines.push(`Last worked ${friendlyTime(worked, this.now(), this.timezone)}.`)
+      const { may } = jobs[0]
+      if (may) lines.push(`It doesn't ask before it does this: "${may}"`)
+      const changes = this.changes.recent(id, 5)
+      if (changes.length) lines.push('Latest changes in your accounts:')
+      for (const change of changes) {
+        lines.push(`- ${friendlyTime(change.at, this.now(), this.timezone)}, ${outcomes[change.status]}: ${nameFully(change)}`)
+      }
       const cost = this.costOf(id)
       if (cost.dollars) lines.push(`It has cost ${dollars(cost.dollars)} so far${cost.listPrice ? LIST : ''}.`)
     } else {
@@ -1167,9 +1499,8 @@ export class Coordinator {
 
   /** Agents like to send their notes along, so a file needs the words of the owner that asked for it. */
   private checkFiles(turn: Turn, { files = [] }: Report) {
-    const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
-    const said = this.ownerSaid(turn.job!).map(({ text }) => ` ${plain(text)} `)
-    const uncalled = files.find(({ asked }) => !plain(asked) || !said.some((text) => text.includes(` ${plain(asked)} `)))
+    const said = this.ownerSaid(turn.job!).map(({ text }) => text)
+    const uncalled = files.find(({ asked }) => !plain(asked) || !wrote(said, asked))
     if (uncalled)
       throw new Refusal(
         `The owner did not write "${uncalled.asked}". Call finish again without ${uncalled.path}, unless ownerSaid has words that ask for such a file.`,
@@ -1437,6 +1768,7 @@ export class Coordinator {
       })
     } finally {
       this.checking.delete(id)
+      this.wipeFiles()
     }
   }
 
@@ -1514,7 +1846,7 @@ export class Coordinator {
               reports: this.reports(job.id, 3).map(({ at, outcome, summary }) => ({ at, outcome, summary })),
               told: db
                 .rows<{ body: string }>(
-                  'SELECT body FROM outbox WHERE job=? AND report IS NOT NULL AND picture IS NULL ORDER BY id DESC LIMIT 3',
+                  'SELECT body FROM outbox WHERE job=? AND report IS NOT NULL AND picture IS NULL AND change IS NULL ORDER BY id DESC LIMIT 3',
                   job.id,
                 )
                 .map(({ body }) => body),
@@ -1523,6 +1855,8 @@ export class Coordinator {
         handoff: job.handoff,
         tools: job.tools,
         connections: this.connectionsOf(job),
+        changing: this.connectionsOf(job)?.filter((name) => this.connections!.changes(name).length),
+        changes: this.shownChanges(this.changes.recent(job.id, 10)),
         commands: this.commandsOf(job),
         logins: this.grant(job)?.sites,
         now,
@@ -1534,7 +1868,7 @@ export class Coordinator {
     if (turn.kind === 'review') {
       const job = db.job(turn.job!)!
       const lastTold = db.one<{ body: string }>(
-        "SELECT body FROM outbox WHERE job=? AND report IS NOT NULL AND picture IS NULL AND status IN ('sent','sending','queued') ORDER BY id DESC LIMIT 1",
+        "SELECT body FROM outbox WHERE job=? AND report IS NOT NULL AND picture IS NULL AND change IS NULL AND status IN ('sent','sending','queued') ORDER BY id DESC LIMIT 1",
         job.id,
       )?.body
       const { output, found } = this.reviewed(turn)
@@ -1558,6 +1892,10 @@ export class Coordinator {
         tools: job.tools,
         lastTold: lastTold && clip(lastTold, 1000),
         savedLogins: this.logins?.sites(),
+        aboutOwner: this.about(),
+        changing: this.connectionsOf(job)?.some((name) => this.connections!.changes(name).length) || undefined,
+        mayChange: job.may ?? undefined,
+        prepared: this.shownChanges(this.changes.from(turn.report!, 'held', 'asked', 'going', 'done', 'refused', 'unknown'), MAX_FOUND),
         report: this.report(turn.report!, output),
       })
     }
@@ -1586,7 +1924,9 @@ export class Coordinator {
       earlierSummary,
       ...(continues ? { sentWithoutYou: this.sentWithoutYou(turn) } : { recentMessages }),
       jobs,
-      connections: this.connections?.list(),
+      connections: this.accounts(),
+      aboutOwner: this.about(),
+      askedOwner: this.shownChanges(this.changes.waiting()),
       savedLogins: this.logins?.sites(),
       replyingTo: replied && {
         message: replied.body,
@@ -1655,6 +1995,8 @@ export class Coordinator {
           ? 'not known'
           : `${dollars(cost.dollars)}${cost.listPrice ? ' at list price' : ''}${unknown ? `, without ${unknown} runs whose cost is not known` : ''}`,
       totals: this.totals(job.id),
+      mayChange: job.may ?? undefined,
+      changes: this.shownChanges(this.changes.recent(job.id, 3), 200),
     }
     const details = {
       task: clip(job.objective, 2000),
@@ -1709,6 +2051,7 @@ export class Coordinator {
       if (worker) {
         const report = parseReport(name, args)
         this.checkFiles(turn, report)
+        this.checkChanges(turn, report)
         const every = this.checkPace(turn, report)
         made.report = report
         return `Report saved. ${every ? `Your check runs ${every} from now on. ` : ''}You are done.`
@@ -1736,6 +2079,8 @@ export class Coordinator {
       if (call.name === 'stay_quiet') {
         if (turn.kind !== 'review' || !(made.again || !this.awaited(turn)))
           throw new Refusal('The owner is waiting for an answer. Reply in plain text.')
+        if (this.changes.from(turn.report!, 'held').length)
+          throw new Refusal('There are prepared changes. Say in a line what they are for, and Dashes asks the owner. If they are wrong, call send_back or drop_change.')
         made.quiet = true
         return 'OK, nothing will be sent. You are done, so end your turn now.'
       }
@@ -1748,6 +2093,8 @@ export class Coordinator {
         const when = this.held(this.store.job(turn.job!)!) ? 'It runs again after midnight, because a spending limit is reached.' : 'Running it again now.'
         return `${when} You will get the new report. ${made.quiet ? 'Nothing is sent to the owner until then.' : 'The owner already knows you are working on it, so call stay_quiet, unless part of the answer is right and they can use it now. Do not text that something is being redone.'}`
       }
+      if (call.name === 'carry_out') return this.carryOut(turn, call.args.changes, call.args.words, call.args.answer)
+      if (call.name === 'drop_change') return this.dropChanges(turn, call.args.changes)
       if (turn.kind !== 'owner')
         throw new Refusal('Only the owner can ask for that. Tell them what you found and let them decide.')
       if (call.name === 'save_login') {
@@ -1761,12 +2108,16 @@ export class Coordinator {
       }
       if (call.name === 'disconnect_account') {
         const { name } = call.args
-        if (!this.connections?.remove(name)) throw new Refusal(`There is no connection called ${name}.`)
-        this.taught.delete(name)
-        return this.noteAction(turn, call, `${name} is disconnected.`, 'Tell the owner, and that they can also remove Dashes in the settings of that account.')
+        const receipt = this.disconnect(turn, name)
+        made.leave = true
+        return receipt
       }
       if (call.name === 'enter_code') return this.enterCode(turn, call.args.job, call.args.site, call.args.code)
       return this.act(turn, conceal(call, made.secrets))
+    }
+    const onChange: ChangeHandler = (...call) => {
+      if (!open || signal.aborted) throw new Refusal('This turn is over, so nothing was done.')
+      return this.prepare(turn, ...call)
     }
     try {
       let result: TurnResult | undefined
@@ -1775,7 +2126,7 @@ export class Coordinator {
         const files = worker
           ? this.ownerPictures(turn.job!).map(({ id, path }) => ({ path, data: this.store.picture(id)!.data }))
           : []
-        result = await this.runtime.run(files.length ? { ...input, files } : input, signal, onTool)
+        result = await this.runtime.run(files.length ? { ...input, files } : input, signal, onTool, onChange)
       } catch (error) {
         failure = classify(error)
         if ((signal.reason as Error | undefined)?.name === 'TimeoutError') failure.reason = 'it ran out of time'
@@ -1818,6 +2169,7 @@ export class Coordinator {
       })
     } finally {
       if (worker) this.running.delete(turn.job!)
+      if (worker) this.wipeFiles()
     }
   }
 
@@ -1909,8 +2261,10 @@ export class Coordinator {
       this.now(),
       turn.id,
     )
+    if (turn.kind === 'worker') this.changes.settle(turn.id, !failure && this.current(turn) ? (made.report?.changes ?? []) : [])
     if (ref?.cost) this.warnOfLimit()
     if (turn.kind !== 'worker' && ref?.threadId) db.set('mainThread', ref.threadId)
+    if (made.leave) this.forgetThread()
     if (turn.kind === 'summary') {
       // Whatever happens, the next message starts a new thread. An older summary is better than none.
       if (result?.text.trim()) db.set('summary', clip(result.text.trim(), 3000))
@@ -1937,6 +2291,7 @@ export class Coordinator {
       const about = { job, report: turn.report, now: this.awaited(turn) }
       if (!silent) this.tell(text || this.unwritten(job!), about)
       if (!silent && !made.again) this.showPictures(turn.report!, about)
+      if (!made.again) this.askAbout(turn.report!, about)
       if (!made.again && this.ending(turn)) this.end(job!)
     } else {
       this.tell(text || this.notes(this.actions(turn.id)))
@@ -1995,7 +2350,7 @@ export class Coordinator {
     const seen = this.lastSeen(job.id)
     // With a check there may be only one agent run a day, a little early, so that is the one to look at.
     const unseen = seen <= this.now() - UNSEEN_MS || (!!this.checks.of(job.id) && dayPasses(seen, job.due))
-    if (report.outcome !== 'quiet' || !job.schedule || report.over || turn.body || first || newCheck || job.redos || lacking || unseen || this.checkOwed(job.id))
+    if (report.outcome !== 'quiet' || !job.schedule || this.changes.from(turn.id, 'held').length || report.over || turn.body || first || newCheck || job.redos || lacking || unseen || this.checkOwed(job.id))
       db.queue('review', '', { job, report: turn.id })
   }
 
@@ -2110,8 +2465,9 @@ export class Coordinator {
       this.tell(
         `Sorry, I couldn't answer ${this.quoted(turn)}: ${reason}. Try sending it again in a bit.`,
       )
-    } else if (!this.nothingNew(turn)) {
-      this.tell(this.unwritten(job!), { job, report: turn.report })
+    } else {
+      if (!this.nothingNew(turn)) this.tell(this.unwritten(job!), { job, report: turn.report })
+      this.askAbout(turn.report!, { job, report: turn.report })
     }
   }
 
@@ -2155,12 +2511,12 @@ export class Coordinator {
   /** Queues a text. News from a repeating Job, unless `now`, and anything marked `later` wait until quiet hours are over. */
   private tell(
     text: string,
-    about: { job?: Job; report?: number | null; asks?: Question; now?: boolean; later?: boolean; picture?: number } = {},
+    about: { job?: Job; report?: number | null; asks?: Question; now?: boolean; later?: boolean; picture?: number; change?: number } = {},
   ) {
-    const { job, report = null, asks = null, now = false, later = false, picture = null } = about
+    const { job, report = null, asks = null, now = false, later = false, picture = null, change = null } = about
     for (const body of split(text))
       this.store.exec(
-        'INSERT INTO outbox(body,job,revision,hold,report,asks,picture,at) VALUES (?,?,?,?,?,?,?,?)',
+        'INSERT INTO outbox(body,job,revision,hold,report,asks,picture,change,at) VALUES (?,?,?,?,?,?,?,?,?)',
         body,
         job?.id ?? null,
         job?.revision ?? null,
@@ -2168,6 +2524,7 @@ export class Coordinator {
         report,
         asks,
         picture,
+        change,
         this.now(),
       )
   }
@@ -2212,6 +2569,7 @@ export class Coordinator {
     }
     this.sendFailures = 0
     this.store.exec("UPDATE outbox SET status='sent',message_id=? WHERE id=?", messageId, delivery.id)
+    if (delivery.change) this.changes.shown(delivery.change)
   }
 
   /** Cancels runs only once the change that made them obsolete is committed. */

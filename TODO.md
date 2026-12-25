@@ -18,10 +18,14 @@ Findings from the 12-hour test on December 22 and 23, 2026 (35 Jobs, 370 finishe
 - A repeating Job can leave a small check that Dashes runs on its own clock without a model. An agent starts only when it finds something, when it fails three times, and once a day.
 - The owner can save a login for a site. Dashes fills it in, and the worker is not given the password. Signed-in browsing has its own profile, and a Job signs in once an hour at most unless the owner asks.
 - The browser image knows older timezone names such as `America/Indianapolis`.
+- The owner connects accounts from the chat. Jobs read them, and Dashes makes a change only after the owner saw it and said yes, or for a repeating Job they told to do it.
+- Dashes keeps what the owner says about themselves and shows it to the main agent in every message.
+- Disconnecting an account removes what its Jobs saved.
+- `npm run trial` runs fixed conversations with a real model and checks what came of them.
 
 ## Logins and keys
 
-- [ ] Let the owner give a key, or sign in to an MCP server, without the worker seeing it (see "Servers that need a sign-in" in ROADMAP.md).
+- [ ] Read and send with a real account. So far it has only been a made-up one.
 - [ ] Try logins on real sites. They have only been tried on made-up ones.
 
 ## Judge rules, not only results

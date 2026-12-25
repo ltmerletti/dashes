@@ -137,6 +137,11 @@ export class TelegramChannel implements Channel {
     return this.api.sendMessage({ chatId: this.chatId, text, ...(picture && { picture }) }, signal)
   }
 
+  /** Telegram counts the messages of a chat in the order it got them. */
+  follows(theirs: string, ours: string) {
+    return Number(theirs) > Number(ours)
+  }
+
   remove(messageId: string, signal: AbortSignal): Promise<void> {
     return this.api.deleteMessage(this.chatId, messageId, signal)
   }

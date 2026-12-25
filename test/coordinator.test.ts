@@ -10,133 +10,7 @@ import type { Picture } from '../src/picture.js'
 import { mainTools, workerTools } from '../src/protocol.js'
 import type { Started } from '../src/connections/connect.js'
 import { Store } from '../src/store.js'
-
-const cleanup: Array<() => unknown> = []
-afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
-})
-
-const MINUTE = 60_000
-const HOUR = 60 * MINUTE
-const observed = { commands: 1, failedCommands: 0 }
-const result = { outcome: 'result', summary: 'Row 11 changed', evidence: '24 to 30', handoff: 'see rows.csv' }
-const quiet = { outcome: 'quiet', summary: 'No change', evidence: 'Same 3 rows', closest: 'Any changed row. None did' }
-
-type Context = Record<string, any>
-type Reply = string | Partial<TurnResult> | void
-type Turn = (turn: {
-  /** The tools these tests call all answer in words. */
-  call: (name: string, args: unknown) => Promise<string>
-  input: TurnInput
-  signal: AbortSignal
-  context: Context
-}) => Reply | Promise<Reply>
-interface Agents {
-  /** Gets the owner's message. */
-  owner?: (message: string, turn: Parameters<Turn>[0]) => Reply | Promise<Reply>
-  worker?: Turn
-  review?: Turn
-}
-
-function setup(agents: Agents = {}, options: CoordinatorOptions & { at?: string } = {}, db = new Store()) {
-  let now = Date.parse(options.at ?? '2026-01-05T15:00Z') // Monday, 10 AM in New York
-  const turns: Array<{ kind: string; input: TurnInput; context: Context }> = []
-  const sent: string[] = []
-  const runtime: AgentRuntime = {
-    async run(input, signal, onTool) {
-      const call = onTool as Parameters<Turn>[0]['call']
-      const last = input.prompt.split('\n').at(-1)!
-      const context = last.startsWith('{') ? JSON.parse(last) : {}
-      const kind =
-        input.role === 'worker'
-          ? 'worker'
-          : context.ownerMessage !== undefined
-            ? 'owner'
-            : context.report
-              ? 'review'
-              : 'summary'
-      const threadId = input.threadId ?? kind + '-' + (turns.length + 1)
-      turns.push({ kind, input, context })
-      const turn = { call, input, signal, context }
-      const reply =
-        kind === 'worker'
-          ? await (agents.worker ?? (({ call }) => finish(call, result)))(turn)
-          : kind === 'owner'
-            ? await (agents.owner ?? (() => 'Still here'))(context.ownerMessage, turn)
-            : kind === 'review'
-              ? await (agents.review ?? review)(turn)
-              : 'The owner likes tea'
-      return {
-        threadId,
-        runId: input.requestId,
-        text: '',
-        ...(kind === 'worker' && { activity: observed }),
-        ...(typeof reply === 'string' ? { text: reply } : reply),
-      }
-    },
-    async check() {
-      throw new Error('These tests leave no checks')
-    },
-  }
-  const channel = {
-    send: vi.fn(async (text: string, _signal?: AbortSignal, _picture?: Picture) => ({
-      messageId: 'out-' + sent.push(text),
-    })),
-    receive: async () => {},
-  }
-  const app = new Coordinator(db, runtime, channel, {
-    now: () => now,
-    timezone: 'America/New_York',
-    minIntervalSeconds: 60,
-    ...options,
-  })
-  cleanup.push(async () => {
-    await app.stop().catch(() => undefined)
-    db.close()
-  })
-  let n = Number(db.get('offset') ?? 0)
-  const say = (text: string, replyTo?: string) => {
-    app.accept({ updateId: n, messageId: 'in-' + n++, text, replyTo })
-  }
-  const ask = async (text: string, replyTo?: string) => {
-    say(text, replyTo)
-    await app.drain()
-  }
-  const advance = async (ms: number) => {
-    now += ms
-    app.tick()
-    await app.drain()
-  }
-  const count = (kind: string) => turns.filter((turn) => turn.kind === kind).length
-  return { db, app, say, ask, advance, turns, sent, channel, count, time: () => now }
-}
-
-const review: Turn = async ({ call, context }) => {
-  if (context.report.outcome !== 'quiet' || context.waiting) return `Found: ${context.report.summary}`
-  await call('stay_quiet', {})
-}
-
-async function finish(call: Parameters<Turn>[0]['call'], report: unknown): Promise<string> {
-  await call('finish', report)
-  return 'Done.'
-}
-
-const start: Agents['owner'] = async (_, { call }) => {
-  await call('start_task', { name: 'Rows', task: 'Make a test file' })
-  return 'On it'
-}
-const every =
-  (every: string, more = {}): Agents['owner'] =>
-  async (_, { call }) => {
-    await call('schedule_job', { name: 'Rows', task: 'Check the rows', every, ...more })
-  }
-
-function gate() {
-  const { promise, resolve } = Promise.withResolvers<void>()
-  return { wait: promise, release: () => resolve() }
-}
-const ended = { code: 'run_failed', submission: 'submitted' }
-const lost = { code: 'timeout', submission: 'submitted' }
+import { cleanup, MINUTE, HOUR, observed, result, quiet, type Context, type Turn, setup, review, finish, start, every, gate, ended, lost } from './harness.js'
 
 describe('conversation', () => {
   it('ends a turn that keeps making the same call, so that the chat goes on', async () => {
@@ -1748,6 +1622,22 @@ describe('what a night of real use turned up', () => {
     expect(count('review')).toBe(1)
   })
 
+  it('sends a reminder on time while no model can be reached', async () => {
+    let down = false
+    const { ask, advance, sent } = setup({
+      owner: async (message, { call }) => {
+        if (down) throw Object.assign(new Error('unreachable'), { code: 'unavailable', submission: 'not_submitted' })
+        await call('remind', { name: 'Bread', text: 'Bread out', at: '2026-01-05T10:10' })
+        return message
+      },
+    })
+    await ask('bread')
+    down = true
+    await ask('and tell me a joke')
+    await advance(10 * MINUTE)
+    expect(sent).toContain('Bread out')
+  })
+
   it('repeats a reminder, but does not pile them up overnight', async () => {
     const { ask, advance, sent, db } = setup(
       {
@@ -1909,7 +1799,7 @@ describe('connections', () => {
     const { ask, turns, db, advance } = setup(
       {
         owner: async (message, { call, context }) => {
-          expect(context.connections).toEqual(list)
+          expect(context.connections).toEqual({ gmail: 'Gmail (can only read)', notion: 'Notion (can only read)' })
           if (message !== 'watch my mail') return 'ok'
           await call('start_task', { name: 'A', task: 'Read it', connections: ['work'] }).catch((error: Error) => refused.push(error.message))
           refused.push(String(await call('find_connection', { words: ['fastmail'] })))
@@ -1920,7 +1810,7 @@ describe('connections', () => {
           return 'On it'
         },
       },
-      { connections: { list: () => list, commands: () => made, remove: () => true } },
+      { connections: { list: () => list, commands: () => made, changes: () => [], change: vi.fn(), remove: () => true } },
     )
     await ask('watch my mail')
     expect(refused[0]).toMatch(/no connection called work. There are gmail, notion/)
@@ -1969,7 +1859,7 @@ describe('connecting from the chat', () => {
           return message === 'I signed in to gmail.' ? 'Got it, Gmail is connected.' : 'Hm'
         },
       },
-      { connections: { list: () => list, commands: () => ({}), remove: (name) => delete list[name] }, connector: { start, paste }, ...more },
+      { connections: { list: () => list, commands: () => ({}), changes: () => [], change: vi.fn(), remove: (name) => delete list[name] }, connector: { start, paste }, ...more },
     )
     return { ...all, start, paste, finish: async (error?: string) => (over!(error), all.app.drain()) }
   }

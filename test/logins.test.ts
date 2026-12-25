@@ -104,6 +104,7 @@ function setup(owner: (message: string, call: Call) => Promise<string | void>, r
       else text = context.report ? 'It is done' : ((await owner(context.ownerMessage, call)) ?? 'ok')
       return { threadId: 't', runId: 'r', text, activity: { commands: 1, failedCommands: 0 } }
     },
+    forget: async () => {},
     check: noCheck,
   }
   const channel: Channel = {
@@ -242,6 +243,7 @@ describe('logins by text', () => {
             await call(name, args).catch((error: Error) => refusals.push(error.message))
         return { threadId: 't', runId: 'r', text: 'ok', activity: { commands: 1, failedCommands: 0 } }
       },
+      forget: async () => {},
       check: noCheck,
     }
     const channel: Channel = { receive: async () => {}, send: async () => ({ messageId: '1' }) }

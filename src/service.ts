@@ -151,6 +151,7 @@ export function createService(
       const closeGate = await startGate(home, config.requestLimits)
       await runtime.start()
       await t3.settleWorkers([...slots, ...config.helperProjects].map(({ projectId }) => projectId), signal)
+      app.wipeFiles()
       const backups =
         options.channelName === 'telegram' ? startBackups(home, (text) => app.notice(text)) : undefined
       const stopBeat = startHeartbeat(store)
