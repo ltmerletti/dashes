@@ -241,6 +241,7 @@ export class SandboxRuntime implements AgentRuntime {
         tools: leads ? leadTools : workerTools,
         toolSocket,
         workspaceSocket: pipe.socketPath,
+        search: workspace !== this.options.closedWorkspace,
       })
       cleanup.push(() => binding.remove())
 
@@ -344,6 +345,7 @@ export class SandboxRuntime implements AgentRuntime {
         tools: workerTools,
         toolSocket,
         workspaceSocket: pipe.socketPath,
+        search: this.workspaceFor(lead.tools, lead.connections) !== this.options.closedWorkspace,
       })
       cleanup.push(() => binding.remove())
       // Read now and not when the work was handed out, so it has what earlier helpers added.

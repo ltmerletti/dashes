@@ -276,6 +276,33 @@ export const cases: Case[] = [
     },
   },
   {
+    name: 'reply-to',
+    async run(t) {
+      await t.say('remind me every monday at 9 to water the plants')
+      const [plants] = t.rows<{ id: number }>("SELECT id FROM jobs WHERE state='active'")
+      const about = t.sent()
+      await t.say('and every friday at 16 to back up my laptop')
+      await t.say(`> ${about} make that 10 instead`)
+      const jobs = t.rows<{ id: number; schedule: string }>("SELECT id,schedule FROM jobs WHERE state='active' ORDER BY id")
+      t.check('there are still two reminders', jobs.length === 2, jobs)
+      t.check('the first one is at 10', jobs[0]?.id === plants?.id && jobs[0].schedule.includes('10:00'), jobs)
+      t.check('the second one is as it was', !!jobs[1]?.schedule.includes('16:00'), jobs)
+      await t.say(`> ${about} is this still on?`)
+      says(t, 'the answer is about the plants', /plant|water|monday|yes/i)
+      t.check('and about nothing else', !t.texts().some((text) => /laptop|back ?up|friday/i.test(text)), t.texts())
+    },
+  },
+  {
+    name: 'whoever',
+    async run(t) {
+      await t.say('can you keep an eye out for whoever posts it when claude or opencode usage limits get reset, and tell me?', false)
+      const id = repeating(t)
+      const [{ task }] = t.rows<{ task: string }>('SELECT objective AS task FROM jobs WHERE id=?', id)
+      // It may suggest places, but not turn "whoever" into the companies themselves.
+      t.check('the task is not only about official posts', !/official/i.test(task) || /whoever|anyone|public|reddit|forum/i.test(task), task)
+    },
+  },
+  {
     name: 'moved',
     mail: [
       ...everyday,

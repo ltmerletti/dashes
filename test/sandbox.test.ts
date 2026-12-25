@@ -39,6 +39,7 @@ const worker = (workspaceSocket = '/tmp/w.sock'): Binding => ({
   tools: [spec('finish')],
   toolSocket: '/tmp/t.sock',
   workspaceSocket,
+  search: true,
 })
 const t3Env = {
   PATH: '/bin',

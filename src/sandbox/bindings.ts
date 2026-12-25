@@ -17,7 +17,14 @@ const tools = z.array(
 )
 export const binding = z.discriminatedUnion('role', [
   z.strictObject({ role: z.literal('main'), tools, toolSocket: socket }),
-  z.strictObject({ role: z.literal('worker'), tools, toolSocket: socket, workspaceSocket: socket }),
+  z.strictObject({
+    role: z.literal('worker'),
+    tools,
+    toolSocket: socket,
+    workspaceSocket: socket,
+    /** Whether it may search the web with the agent's own tool, which runs outside the sandbox. */
+    search: z.boolean(),
+  }),
 ])
 export type Binding = z.infer<typeof binding>
 
