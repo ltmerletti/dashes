@@ -70,7 +70,7 @@ describe('conversation', () => {
     expect(turns.at(-1)!.context).toMatchObject({
       now: 'Mon 2026-01-05T10:00',
       timezone: 'America/New_York',
-      replyingTo: { message: 'Found: Row 11 changed', job: 1, report: result },
+      replyingTo: { writtenBy: 'you', message: 'Found: Row 11 changed', jobs: [1], report: result },
       jobs: [
         {
           job: 1,
@@ -373,6 +373,52 @@ describe('tools', () => {
     await ask('/stop 1')
     await ask('third')
     expect(db.job(2)?.objective).toBe('third')
+  })
+})
+
+describe('a reply to an earlier message', () => {
+  it('tells the main agent which message and which Jobs it is about', async () => {
+    const { app, ask, turns } = setup({ owner: (message, turn) => (message.startsWith('watch') ? every('1h')!(message, turn) : 'ok') })
+    await ask('watch the rows')
+    await ask('watch the columns')
+    expect(turns.findLast(({ kind }) => kind === 'owner')!.input.prompt).not.toContain('replyingTo')
+    // To the answer that set up the first Job, then to the owner's own message for the second.
+    await ask('still going?', 'out-1')
+    expect(turns.at(-1)!.context.replyingTo).toMatchObject({ writtenBy: 'you', message: expect.stringContaining('#1 is on'), jobs: [1] })
+    await ask('stop that one', 'in-1')
+    expect(turns.at(-1)!.context.replyingTo).toEqual({ writtenBy: 'the owner', message: 'watch the columns', jobs: [2] })
+    app.accept({ updateId: 90, messageId: 'in-90', text: 'why?', replyTo: 'out-1', quote: 'every hour' })
+    await app.drain()
+    expect(turns.at(-1)!.context.replyingTo.picked).toBe('every hour')
+    expect(turns.at(-1)!.input.prompt).toContain('replyingTo is the message the owner answers')
+  })
+})
+
+describe('typing', () => {
+  it('shows while the owner waits for the main agent, and not while a worker is at it', async () => {
+    const answer = gate()
+    const work = gate()
+    const { app, say, advance, channel, sent } = setup({
+      owner: async (message, turn) => {
+        await answer.wait
+        return start!(message, turn)
+      },
+      worker: async ({ call }) => (await work.wait, finish(call, result)),
+    })
+    const typing = vi.fn(async () => {})
+    Object.assign(channel, { typing })
+    say('make a file')
+    app.tick()
+    app.tick()
+    expect(typing).toHaveBeenCalledTimes(1)
+    answer.release()
+    await vi.waitFor(() => expect(sent).toEqual(['On it']))
+    typing.mockClear()
+    void advance(60_000)
+    app.tick()
+    expect(typing).not.toHaveBeenCalled()
+    work.release()
+    await app.drain()
   })
 })
 

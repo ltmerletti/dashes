@@ -142,6 +142,14 @@ export class TelegramChannel implements Channel {
     return Number(theirs) > Number(ours)
   }
 
+  typing(signal: AbortSignal): Promise<void> {
+    return this.api.sendTyping(this.chatId, signal)
+  }
+
+  offer(commands: Record<string, string>, signal: AbortSignal): Promise<void> {
+    return this.api.setCommands(Object.entries(commands).map(([command, description]) => ({ command, description })), signal)
+  }
+
   remove(messageId: string, signal: AbortSignal): Promise<void> {
     return this.api.deleteMessage(this.chatId, messageId, signal)
   }
@@ -184,6 +192,7 @@ export class TelegramChannel implements Channel {
       ...(pictures.length && { pictures }),
       ...(unread && { unread }),
       ...(first.reply_to_message && { replyTo: String(first.reply_to_message.message_id) }),
+      ...(first.quote && { quote: first.quote.text }),
     }
   }
 

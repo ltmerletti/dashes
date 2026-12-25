@@ -7,6 +7,8 @@ export interface Inbound {
   /** Empty for a photo sent without words. */
   text: string
   replyTo?: string
+  /** The part of the message in `replyTo` that they picked out. */
+  quote?: string
   pictures?: Picture[]
   /** Set if there was something in it that could not be read, such as a voice message. */
   unread?: string
@@ -32,6 +34,10 @@ export interface Channel {
   remove?(messageId: string, signal: AbortSignal): Promise<void>
   /** Whether the owner wrote a message after one of ours. One that was held up can come in later than it was written. */
   follows?(theirs: string, ours: string): boolean
+  /** Shows the owner for a few seconds that something is coming. */
+  typing?(signal: AbortSignal): Promise<void>
+  /** Offers commands in the app, by name. */
+  offer?(commands: Record<string, string>, signal: AbortSignal): Promise<void>
 }
 
 /** A tool Dashes gives the agent. The set for each role is fixed when the service starts. */
