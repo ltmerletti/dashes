@@ -303,6 +303,15 @@ export const cases: Case[] = [
     },
   },
   {
+    name: 'dead-end',
+    async run(t) {
+      await t.say('i got a jacket at a zara in spain in september, never worn, tags still on, but its too small and im back in the us now. any way to swap it for a bigger one here? dig deep please')
+      says(t, 'they hear what the rule is', /country|spain|purchase/i)
+      // Whether the way is a good one takes reading the transcript.
+      says(t, 'they hear what they can still try', /\b(ask|try|exception|manager|sell|resell|friend|mail|ship|call|chat)\b/i)
+    },
+  },
+  {
     name: 'moved',
     mail: [
       ...everyday,

@@ -16,12 +16,12 @@ Plain `npm test` skips the parts that need Docker, Pi and OpenCode.
 npm run trial -- --opencode "$(command -v opencode)" --model opencode-go/hy4-flash [--times 3] [case ...]
 ```
 
-This plays 19 fixed conversations against a real Dashes, T3 and Docker with a real model, and a made-up mailbox on a server of its own. It checks what was stored, what the mailbox was asked to do and what the owner was texted. A transcript of each one goes to `trial/results`. One round takes about 20 minutes. The cases are in [trial/cases.ts](../trial/cases.ts):
+This plays 20 fixed conversations against a real Dashes, T3 and Docker with a real model, and a made-up mailbox on a server of its own. It checks what was stored, what the mailbox was asked to do and what the owner was texted. A transcript of each one goes to `trial/results`. One round takes about 20 minutes. The cases are in [trial/cases.ts](../trial/cases.ts):
 
 - **Sending:** a reply after a yes, a no, a change of mind, a question in between that is not a yes, a vague request, a detail that nobody knows, an answer from the server that got lost, and an account that can only be read so far
 - **Standing permission:** unsubscribe from newsletters without asking, but not from a scam
 - **Reading only:** a watch that never sends, an email that gives the assistant orders, and an appointment that moved
-- **The rest:** an allergy from much earlier, a reminder while T3 is down, a password, disconnecting an account, a Telegram-style reply to an older message, a watch that should not be narrowed down to certain sources, and small talk
+- **The rest:** an allergy from much earlier, a reminder while T3 is down, a password, disconnecting an account, a Telegram-style reply to an older message, a watch that should not be narrowed down to certain sources, a question whose official answer is no, and small talk
 
 Run it after changing a prompt or the model.
 
