@@ -6,6 +6,7 @@ import { gateAddress } from '../gate.js'
 import { costsFolder, recordUsage } from '../sandbox/cost.js'
 import type { Picture } from '../picture.js'
 import { callTool } from '../sandbox/tool-socket.js'
+import { SEARCH } from './launcher.js'
 import { callWorkspaceTool, workspaceSpecs, workspaceTools } from '../workspace/pi-extension.js'
 
 interface Tokens {
@@ -66,6 +67,11 @@ interface Host {
     ): Promise<unknown>
     hook(name: 'execute.before', callback: (event: { tool: string; sessionID: string }) => Promise<void>): Promise<unknown>
   }
+  websearch: {
+    transform(
+      callback: (editor: { default: { get(): string | false | undefined; set(provider: string): void } }) => void,
+    ): Promise<unknown>
+  }
 }
 
 interface Shown {
@@ -98,12 +104,12 @@ function between(before: Total, after: Total) {
 }
 
 /**
- * Gives each T3 thread its Dashes tools and nothing else. The launcher's policy already stops OpenCode's
+ * Gives each T3 thread its Dashes tools, a worker also OpenCode's web search, and nothing else. The launcher's policy already stops OpenCode's
  * own tools. This also keeps them, and T3's, out of what the model sees.
  */
 export default {
   id: 'dashes',
-  async setup({ options, location, session, event: events, tool }: Host) {
+  async setup({ options, location, session, event: events, tool, websearch }: Host) {
     const { home } = options
     if (typeof home !== 'string') throw new Error('The Dashes plugin needs its home folder')
 
@@ -127,11 +133,12 @@ export default {
       if (!totals.has(sessionID)) totals.set(sessionID, { cost, tokens })
       if (bound.role === 'main') mainSessions.add(sessionID)
       const names = bound.tools.map(({ name }) => name)
-      return { thread, bound, names: new Set(bound.role === 'worker' ? [...names, ...workspaceTools] : names) }
+      if (bound.role === 'worker') names.push(...workspaceTools, ...(bound.search ? [SEARCH] : []))
+      return { thread, bound, names: new Set(names) }
     }
 
     await tool.transform((editor) => {
-      for (const { id } of editor.list()) editor.remove(id)
+      for (const { id } of editor.list()) if (id !== SEARCH) editor.remove(id)
       for (const { name, description, parameters } of specs.values())
         editor.add({
           name,
@@ -149,8 +156,13 @@ export default {
           },
         })
     })
+    // Without a choice of the owner, OpenCode would stop and ask for one that nobody sees.
+    await websearch.transform((editor) => {
+      if (editor.default.get() === undefined) editor.default.set('random')
+    })
     await tool.hook('execute.before', async (event) => {
-      if (!specs.has(event.tool)) throw new Error(`${event.tool} is not available here.`)
+      const known = event.tool === SEARCH ? (await profile(event.sessionID)).names : specs
+      if (!known.has(event.tool)) throw new Error(`${event.tool} is not available here.`)
     })
     await session.hook('context', async (event) => {
       const names = await profile(event.sessionID).then(

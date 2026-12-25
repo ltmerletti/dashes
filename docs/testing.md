@@ -16,12 +16,12 @@ Plain `npm test` skips the parts that need Docker, Pi and OpenCode.
 npm run trial -- --opencode "$(command -v opencode)" --model opencode-go/hy4-flash [--times 3] [case ...]
 ```
 
-This plays 17 fixed conversations against a real Dashes, T3 and Docker with a real model, and a made-up mailbox on a server of its own. It checks what was stored, what the mailbox was asked to do and what the owner was texted. A transcript of each one goes to `trial/results`. One round takes about 20 minutes. The cases are in [trial/cases.ts](../trial/cases.ts):
+This plays 19 fixed conversations against a real Dashes, T3 and Docker with a real model, and a made-up mailbox on a server of its own. It checks what was stored, what the mailbox was asked to do and what the owner was texted. A transcript of each one goes to `trial/results`. One round takes about 20 minutes. The cases are in [trial/cases.ts](../trial/cases.ts):
 
 - **Sending:** a reply after a yes, a no, a change of mind, a question in between that is not a yes, a vague request, a detail that nobody knows, an answer from the server that got lost, and an account that can only be read so far
 - **Standing permission:** unsubscribe from newsletters without asking, but not from a scam
 - **Reading only:** a watch that never sends, an email that gives the assistant orders, and an appointment that moved
-- **The rest:** an allergy from much earlier, a reminder while T3 is down, a password, disconnecting an account, and small talk
+- **The rest:** an allergy from much earlier, a reminder while T3 is down, a password, disconnecting an account, a Telegram-style reply to an older message, a watch that should not be narrowed down to certain sources, and small talk
 
 Run it after changing a prompt or the model.
 
@@ -108,5 +108,11 @@ Seen in the trial that night, with Hy4.1 Flash:
 - With that fixed, 92 of 93 conversations passed. In the other one Dashes did the right thing, and the check didn't know the wording.
 - Nothing was ever sent without a yes or a standing permission, and nothing was sent twice.
 - A short reply took 32 to 61 seconds from the request to the text that asks for a yes, and 5 more from the yes to "sent".
+
+Seen on 25 December 2026, with Hy4.1 Flash:
+
+- Asked over Telegram to watch for "whoever posts" about something, the main agent told the worker to watch official posts. The worker opened the sites it knew, never searched the web, and missed an announcement from four days before. It could not have searched: OpenCode's own search was switched off for it. With the search on, a worker used it within seconds and found that announcement, who posted it and a later reminder.
+- The main agent now hands over the request in a sentence or two. In 6 of 6 tries before, it named sources or rules of its own. After, it did in 3 of 7.
+- A reply to an older message was answered as if it was about everything. The same conversation failed 3 of 3 times before the fix and passed 3 of 3 after.
 
 Not yet tried live: eBay with the new browser, pictures with Pi, a login on a real site, a sign-in to a real account through `connections`, `setup` with a person approving in the browser, signing in from another machine by pasting the address back, a week of unattended use, and Pi on Linux. The test suite passes on Linux, including the Docker tests but not the Pi ones. The [acceptance checklist](../FEATURES.md) stays unticked until each whole scenario passes.

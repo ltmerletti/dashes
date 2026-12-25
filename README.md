@@ -59,6 +59,8 @@ Dashes also makes a backup every day in `~/.local/state/dashes/backups` and keep
 
 You can say all of this in your own words. "Make it every two hours" or "stop looking" works, and repeating jobs start as soon as you ask. If something fails, Dashes asks if you want it to try again and you can answer yes or no. If it wants to do something you didn't ask for that would cost money, contact someone or be hard to undo, it asks you first.
 
+To ask about an older message on Telegram, reply to it.
+
 The commands are there for when you want an answer without waiting for the agent.
 
 | Command | |
@@ -159,7 +161,7 @@ Dashes fills the password in itself, only on that site, and the worker isn't giv
 
 You text with the main agent. When you ask a question or give it a task, it starts a second agent, called a worker, to do it. The worker sends back a report when it's done, and the main agent reads it and texts you the answer. Ask something more about it and the question goes back to that worker's files and notes.
 
-The main agent gives each worker one goal and the tools for it. Every worker has a shell, Python and Node, and some also get Chrome, for sites like Facebook Marketplace that need it. Every worker also sees what you wrote, word for word. If the report falls short of the goal, the main agent sends the work back with a note on what's missing.
+The main agent gives each worker one goal and the tools for it. Every worker has a shell, Python and Node, and some also get Chrome, for sites like Facebook Marketplace that need it. On OpenCode, workers that may use the web also have its web search. It needs no key, and sends the search words to a service such as Exa or Parallel. Every worker also sees what you wrote, word for word. If the report falls short of the goal, the main agent sends the work back with a note on what's missing.
 
 If you want something watched or done regularly, it becomes a repeating job. Dashes keeps the schedule itself and starts a new worker each time the job is due, with the files and notes from the last run. No agent runs in between. That worker is in charge of the job. It decides what's worth telling the main agent, and when there is a lot to go through it splits the work between helpers, three at a time, and later ones get what earlier ones learned. If the server was off, the job runs once when Dashes is back.
 

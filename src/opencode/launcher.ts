@@ -12,6 +12,9 @@ const plugin = fileURLToPath(new URL('.', import.meta.url)).replace(/\/$/, '')
  */
 const DATABASE = 'opencode-dashes.db'
 
+/** The one tool of OpenCode that agents here use. It sends a query to a search service and touches no files. */
+export const SEARCH = 'websearch'
+
 /**
  * T3 starts this in place of OpenCode. One server then runs every thread, so what each may do is decided in
  * the plugin. The policy stops OpenCode's own shell and file tools even if T3 gives a thread full access, and
@@ -31,11 +34,12 @@ export function planOpenCode(home: string, argv: readonly string[], given: NodeJ
   const { compaction } = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? '{}')
   const config = {
     ...(compaction && { compaction }),
-    plugins: ['-opencode.tool.*', '-opencode.skill', { package: plugin, options: { home } }],
+    plugins: ['-opencode.tool.*', `opencode.tool.${SEARCH}`, '-opencode.skill', { package: plugin, options: { home } }],
     // Dashes limits output itself and says so. OpenCode would cut out the middle and point to a host file.
     tool_output: { max_lines: 1_000_000, max_bytes: 8 * TOOL_BYTES },
     policies: [
       { action: 'tool.use', resource: '*', effect: 'deny' },
+      { action: 'tool.use', resource: `${SEARCH}:*`, effect: 'allow' },
       { action: 'plugin.use', resource: '*', effect: 'deny' },
       { action: 'plugin.use', resource: plugin, effect: 'allow' },
     ],

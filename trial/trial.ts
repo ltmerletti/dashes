@@ -92,14 +92,15 @@ export class Trial {
     return run ? [this.home, run] : [this.home]
   }
 
-  /** Sends one text as the owner and waits until Dashes is done with it and everything that came of it. */
-  async say(text: string) {
+  /** Sends one text as the owner and waits until Dashes is done with it and everything that came of it, or only until it is answered. */
+  async say(text: string, all = true) {
     this.note(`> ${text}`, true)
     this.chat!.stdin!.write(`${text}\n`)
     this.said++
     const taken = () => this.rows<{ value: string }>("SELECT value FROM settings WHERE key='offset:terminal'")[0]?.value
     await this.until('the text to be taken', () => Number(taken() ?? 0) >= this.said, 2)
-    await this.settle()
+    const answering = () => this.rows("SELECT id FROM turns WHERE kind='owner' AND status IN ('queued','running')").length
+    await (all ? this.settle() : this.until('an answer', () => !answering(), 5))
   }
 
   /** New mail, and then the next run of every repeating Job without the wait for it. */
@@ -166,6 +167,10 @@ export class Trial {
   /** What the owner got since the last thing that was said or done, or in the whole case. */
   texts(all = false): string[] {
     return this.rows<{ body: string }>("SELECT body FROM outbox WHERE status='sent' AND id>? ORDER BY id", all ? 0 : this.mark).map(({ body }) => body)
+  }
+  /** The number of the newest text in the terminal, to reply to with "> 3 words". */
+  sent(): number {
+    return this.rows<{ n: number }>("SELECT count(*) AS n FROM outbox WHERE status='sent'")[0].n
   }
   changes(...status: string[]): Change[] {
     return this.rows<Change & { args: string }>('SELECT id,tool,args,status,ruled FROM changes ORDER BY id')
