@@ -57,6 +57,8 @@ export const telegramMessageSchema = z.object({
       message_id: z.number().int(),
     })
     .optional(),
+  /** What the owner selected in the message they reply to. */
+  quote: z.object({ text: z.string() }).optional().catch(undefined),
 })
 
 export const telegramUpdateSchema = z.object({
@@ -326,6 +328,16 @@ export class BotApiClient {
   async deleteMessage(chatId: string, messageId: string, signal: AbortSignal): Promise<void> {
     const params = { chat_id: chatId, message_id: Number(messageId) }
     await this.callReadMethod('deleteMessage', params, z.literal(true), signal)
+  }
+
+  /** Telegram shows this for five seconds, or until the next message. */
+  async sendTyping(chatId: string, signal: AbortSignal): Promise<void> {
+    await this.callReadMethod('sendChatAction', { chat_id: chatId, action: 'typing' }, z.literal(true), signal)
+  }
+
+  /** Fills the menu next to the text box. */
+  async setCommands(commands: { command: string; description: string }[], signal: AbortSignal): Promise<void> {
+    await this.callReadMethod('setMyCommands', { commands }, z.literal(true), signal)
   }
 
   async sendMessage(

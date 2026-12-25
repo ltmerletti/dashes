@@ -46,6 +46,12 @@ From `src/telegram/index.ts`:
 - On validation failures or any other HTTP 4xx, the outcome is `'rejected'`.
 - After `'uncertain'` or `'rejected'`, the coordinator asks the owner whether to send it again. `send` never retries automatically.
 
+## Replies, typing and the menu
+
+- When the owner replies to a message, `replyTo` is its ID and `quote` is the part they picked, if any. The coordinator looks up what that message was about.
+- `typing` shows "typing" for about 5 seconds. The coordinator repeats it while the main agent works on an answer.
+- `offer` sets the commands that Telegram shows in the menu next to the text field.
+
 ## Security notes
 
 - Telegram bot chats are cloud chats and are **not** end-to-end encrypted. Keep credentials, account grants, sensitive approvals, and high-sensitivity data out of Telegram messages.

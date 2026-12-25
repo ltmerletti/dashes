@@ -163,6 +163,13 @@ const plainCommands = /^(pause|resume|stop|retry|skip)\s+#?(\d+)$/i
 const yes = /^(y|yes|yes please|yeah|yep|yup|sure|ok|okay|please|please do|go ahead|do it|try (it |that )?again|retry)$/i
 const no = /^(n|no|no thanks|nope|nah|skip|skip (it|that)|drop (it|that)|leave it|forget it|never ?mind)$/i
 const sendAgain = /^(re-?send|send)( it| them| that)?( again)?$/i
+/** What a chat app can offer in a menu. */
+export const menu = {
+  status: "What's running, and what today cost",
+  retry: 'Try again what got stuck',
+  skip: 'Drop what got stuck',
+  help: 'What I understand',
+}
 const help = [
   'Just text me what you need, in your own words.',
   '',
@@ -233,6 +240,9 @@ const outcomes: Record<Change['status'], string> = {
   dropped: 'dropped',
 }
 
+/** Telegram shows it for five seconds. */
+const TYPING_MS = 4_000
+
 /** How often the main agent may make the very same call in a row. */
 const MAX_SAME = 3
 
@@ -270,6 +280,7 @@ export class Coordinator {
   private readonly changes: Changes
   /** The turn in which the owner wanted an account that needs an ID first. */
   private readonly setups = new Map<string, number>()
+  private typedAt = 0
   private readonly halt = new AbortController()
   /** The turn that was last told why a worker should not have an account and the web. */
   private warned?: number
@@ -369,7 +380,7 @@ export class Coordinator {
       if (event.unread === 'photo') this.tell("I couldn't open a photo you sent. Try sending it again, or a smaller one.")
       else if (event.unread) this.tell(`I can only read text and photos, so I couldn't open the ${event.unread}.`)
       if (event.pictures?.length) {
-        db.addPictures(db.queue('owner', event.text, { replyTo: event.replyTo, message: event.messageId }), event.pictures, this.now())
+        db.addPictures(db.queue('owner', event.text, { replyTo: event.replyTo, quote: event.quote, message: event.messageId }), event.pictures, this.now())
         return this.warnIfStuck()
       }
       if (!event.text) return
@@ -380,7 +391,7 @@ export class Coordinator {
       // It holds a code, and the sign-in is waiting for it.
       if (this.connector?.paste(event.text)) return
       if (this.answer(event)) return
-      db.queue('owner', event.text, { replyTo: event.replyTo, message: event.messageId })
+      db.queue('owner', event.text, { replyTo: event.replyTo, quote: event.quote, message: event.messageId })
       this.warnIfStuck()
     })
     this.tick()
@@ -433,8 +444,8 @@ export class Coordinator {
   }
 
   private stopTarget({ replyTo }: Inbound): number {
-    const linked = replyTo ? this.message(replyTo)?.job : undefined
-    if (linked) return linked
+    const linked = replyTo ? this.message(replyTo)?.jobs : undefined
+    if (linked?.length === 1) return linked[0]
     const jobs = this.store.jobs("state IN ('active','paused') LIMIT 2")
     return jobs.length === 1 ? jobs[0].id : 0
   }
@@ -1525,11 +1536,19 @@ export class Coordinator {
   }
 
   private message(id: string) {
-    return this.store.one<{ body: string; job: number | null; report: string | null }>(
-      `SELECT outbox.body,outbox.job,turns.output AS report FROM outbox LEFT JOIN turns ON turns.id=outbox.report
+    const sent = this.store.one<{ body: string; job: number | null; report: string | null; turn: number | null; change: number | null }>(
+      `SELECT outbox.body,outbox.job,turns.output AS report,outbox.turn,outbox.change FROM outbox LEFT JOIN turns ON turns.id=outbox.report
       WHERE message_id=? ORDER BY outbox.id DESC LIMIT 1`,
       id,
     )
+    if (sent) return { ...sent, by: 'you', jobs: sent.job ? [sent.job] : this.setUpIn(sent.turn) }
+    const own = this.store.one<{ id: number; body: string }>("SELECT id,body FROM turns WHERE kind='owner' AND message=? ORDER BY id DESC LIMIT 1", id)
+    return own && { body: own.body, by: 'the owner', jobs: this.setUpIn(own.id), report: null, change: null }
+  }
+
+  /** The Jobs that an answer to the owner set up or changed. */
+  private setUpIn(turn: number | null) {
+    return this.store.rows<{ job: number }>('SELECT job FROM asks WHERE turn=? ORDER BY job', turn).map(({ job }) => job)
   }
 
   private schedule() {
@@ -1728,6 +1747,17 @@ export class Coordinator {
     for (const [turn, input] of launches) this.track(this.execute(turn, input))
     for (const check of checks) this.track(this.runCheck(check))
     if (delivery) this.track(this.send(delivery))
+    else this.showTyping()
+  }
+
+  /** While the main agent is on something that the owner waits for. A worker can take minutes, so that does not count. */
+  private showTyping() {
+    const now = this.now()
+    if (!this.channel.typing || now - this.typedAt < TYPING_MS) return
+    const turn = this.store.one<Turn>("SELECT * FROM turns WHERE kind IN ('owner','review') AND status='running'")
+    if (!turn || (turn.kind === 'review' && !this.awaited(turn))) return
+    this.typedAt = now
+    this.channel.typing(AbortSignal.any([this.halt.signal, AbortSignal.timeout(TYPING_MS)])).catch(() => undefined)
   }
 
   /** Runs that wait for a place, what the owner is waiting for first. */
@@ -1929,8 +1959,11 @@ export class Coordinator {
       askedOwner: this.shownChanges(this.changes.waiting()),
       savedLogins: this.logins?.sites(),
       replyingTo: replied && {
+        writtenBy: replied.by,
         message: replied.body,
-        job: replied.job ?? undefined,
+        picked: turn.quote ?? undefined,
+        jobs: replied.jobs.length ? replied.jobs : undefined,
+        change: replied.change ?? undefined,
         report: replied.report ? JSON.parse(replied.report) : undefined,
       },
       ownerMessage: turn.body,
@@ -2294,7 +2327,7 @@ export class Coordinator {
       if (!made.again) this.askAbout(turn.report!, about)
       if (!made.again && this.ending(turn)) this.end(job!)
     } else {
-      this.tell(text || this.notes(this.actions(turn.id)))
+      this.tell(text || this.notes(this.actions(turn.id)), { turn: turn.id })
       for (const more of text ? (made.after ?? []) : []) this.tell(more, { now: true })
     }
     if (
@@ -2511,12 +2544,12 @@ export class Coordinator {
   /** Queues a text. News from a repeating Job, unless `now`, and anything marked `later` wait until quiet hours are over. */
   private tell(
     text: string,
-    about: { job?: Job; report?: number | null; asks?: Question; now?: boolean; later?: boolean; picture?: number; change?: number } = {},
+    about: { job?: Job; report?: number | null; asks?: Question; now?: boolean; later?: boolean; picture?: number; change?: number; turn?: number } = {},
   ) {
-    const { job, report = null, asks = null, now = false, later = false, picture = null, change = null } = about
+    const { job, report = null, asks = null, now = false, later = false, picture = null, change = null, turn = null } = about
     for (const body of split(text))
       this.store.exec(
-        'INSERT INTO outbox(body,job,revision,hold,report,asks,picture,change,at) VALUES (?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO outbox(body,job,revision,hold,report,asks,picture,change,turn,at) VALUES (?,?,?,?,?,?,?,?,?,?)',
         body,
         job?.id ?? null,
         job?.revision ?? null,
@@ -2525,6 +2558,7 @@ export class Coordinator {
         asks,
         picture,
         change,
+        turn,
         this.now(),
       )
   }

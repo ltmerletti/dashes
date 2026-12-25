@@ -62,6 +62,35 @@ function makeMessageUpdate(
   }
 }
 
+describe('TelegramChannel', () => {
+  it('shows typing, offers its commands and passes on the part of a message that was picked', async () => {
+    const calls: [string, unknown][] = []
+    const controller = new AbortController()
+    const channel = new TelegramChannel({
+      token: TEST_TOKEN,
+      chatId: TEST_CHAT_ID,
+      userId: TEST_USER_ID,
+      fetch: async (input, init) => {
+        const method = String(input).split('/').at(-1)!
+        calls.push([method, JSON.parse(String(init?.body))])
+        if (method !== 'getUpdates') return jsonResponse({ ok: true, result: true })
+        const update = makeMessageUpdate(1, { replyToMessageId: 77 })
+        Object.assign(update.message as object, { quote: { text: 'every hour', position: 3 } })
+        return jsonResponse({ ok: true, result: [update] })
+      },
+    })
+    await channel.typing(controller.signal)
+    await channel.offer({ status: 'What runs' }, controller.signal)
+    expect(calls).toEqual([
+      ['sendChatAction', { chat_id: TEST_CHAT_ID, action: 'typing' }],
+      ['setMyCommands', { commands: [{ command: 'status', description: 'What runs' }] }],
+    ])
+    const accepted: Inbound[] = []
+    await channel.receive(0, async (event) => (accepted.push(event), controller.abort()), controller.signal)
+    expect(accepted[0]).toMatchObject({ replyTo: '77', quote: 'every hour' })
+  })
+})
+
 describe('TelegramChannel.receive', () => {
   it('long-polls with persisted offset, delivers paired messages in order, and preserves replyTo', async () => {
     const controller = new AbortController()

@@ -3,7 +3,7 @@ import { startBackups } from './backup.js'
 import type { Channel } from './contracts.js'
 import { readPrivate, replacePrivate, settings, type Settings } from './config.js'
 import { startGate } from './gate.js'
-import { Coordinator, type CoordinatorOptions } from './coordinator.js'
+import { Coordinator, menu, type CoordinatorOptions } from './coordinator.js'
 import { startHeartbeat } from './ops/health.js'
 import { Connector } from './connections/connect.js'
 import { Connections } from './connections/index.js'
@@ -163,6 +163,7 @@ export function createService(
             stopped.abort(error)
           }
         }, 500)
+        channel.offer?.(menu, both).catch(() => undefined)
         try {
           await channel.receive(app.offset(firstOffset), async (event) => app.accept(event), both)
         } catch (error) {

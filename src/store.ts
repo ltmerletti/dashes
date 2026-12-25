@@ -59,6 +59,8 @@ export interface Turn {
   /** What the owner wrote. For a worker, the further request to deal with instead of the whole task. */
   body: string
   reply_to: string | null
+  /** The part of that message the owner picked out. */
+  quote: string | null
   input: string | null
   attempt: number
   not_before: number
@@ -199,6 +201,9 @@ const migrations = [
   ALTER TABLE turns ADD COLUMN cause INTEGER REFERENCES turns(id);
   ALTER TABLE jobs ADD COLUMN left_connections TEXT NOT NULL DEFAULT '[]';
   ALTER TABLE jobs ADD COLUMN may TEXT;`,
+
+  `ALTER TABLE outbox ADD COLUMN turn INTEGER REFERENCES turns(id);
+  ALTER TABLE turns ADD COLUMN quote TEXT;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */
@@ -284,9 +289,9 @@ export class Store {
   job(id: number): Job | undefined {
     return this.jobs('id=?', id)[0]
   }
-  queue(kind: Turn['kind'], body: string, link: { job?: Job; replyTo?: string; report?: number; message?: string; cause?: number } = {}) {
+  queue(kind: Turn['kind'], body: string, link: { job?: Job; replyTo?: string; quote?: string; report?: number; message?: string; cause?: number } = {}) {
     const { lastInsertRowid } = this.exec(
-      'INSERT INTO turns(kind,body,job,revision,reply_to,report,message,cause) VALUES (?,?,?,?,?,?,?,?)',
+      'INSERT INTO turns(kind,body,job,revision,reply_to,report,message,cause,quote) VALUES (?,?,?,?,?,?,?,?,?)',
       kind,
       body,
       link.job?.id ?? null,
@@ -295,6 +300,7 @@ export class Store {
       link.report ?? null,
       link.message ?? null,
       link.cause ?? null,
+      link.quote ?? null,
     )
     return Number(lastInsertRowid)
   }
