@@ -140,6 +140,7 @@ function harness(inner: AgentStarter['run'], files: Record<string, string> = {})
     answer?: (line: string) => Promise<string>
   }> = []
   const sandbox = (image: string): SandboxOptions['workspace'] => ({
+    forget: async () => {},
     async open(job) {
       const aborter = new AbortController()
       const checkpoint = vi.fn(async () => aborter.abort())

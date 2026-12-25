@@ -121,16 +121,19 @@ export class Connector {
 
   /**
    * Starts a sign-in and returns the link for it. `done` hears how it ended, unless the owner never finished it.
-   * `url` is for a server that is not on the list.
+   * `url` is for a server that is not on the list. `change` asks for more than reading, where that is a choice.
    */
   async start(
     name: string,
-    { url, id, secret }: { url?: string; id?: string; secret?: string },
+    { url, id, secret, change }: { url?: string; id?: string; secret?: string; change?: boolean },
     done: (error?: string) => void,
   ): Promise<Started> {
     const listed = known.find((server) => server.name === name)
     const server: Known | undefined = listed ?? (url ? { name, by: new URL(url).hostname, url, about: `${name}, at ${new URL(url).hostname}` } : undefined)
     if (!server) throw new SignInError('invalid_endpoint', `${name} is not on the list`)
+    // Signing in again does not take away what it could do.
+    const more = change || !!this.connections.changes(name).length
+    if (change && server.scope && !server.change) throw new SignInError('unsupported', `Dashes can only read in ${name}`)
     const address = await this.findAddress(this.port)
     const back = `${address ?? `http://127.0.0.1:${this.port}`}${CALLBACK_PATH}`
     const saved = this.ids()
@@ -155,7 +158,7 @@ export class Connector {
       const access = await signInTo({
         url: server.url,
         name,
-        scope: server.scope,
+        scope: (more && server.change) || server.scope,
         params: server.params,
         signal,
         listen,
@@ -168,7 +171,9 @@ export class Connector {
       const tools = await new McpClient(server.url, async () => access?.token, name).listTools({ timeoutMs: 30_000, signal })
       const allowed = tools.filter(reads).map((tool) => tool.name)
       if (!allowed.length) throw new SignInError('unsupported', `${name} does not say which of its tools only read`)
-      this.connections.save(name, { url: server.url, about: server.about, tools: allowed, access: access ?? null })
+      // Where the sign-in has no such choice, it covers changes from the start, and the owner is asked about each one.
+      const changes = more || !server.scope ? tools.filter((tool) => !reads(tool)).map((tool) => tool.name) : []
+      this.connections.save(name, { url: server.url, about: server.about, tools: allowed, ...(changes.length && { changes }), access: access ?? null })
     }
     const ended = work().finally(() => {
       if (key) this.links.delete(key)

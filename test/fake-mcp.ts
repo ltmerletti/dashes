@@ -5,14 +5,35 @@ import type { AddressInfo } from 'node:net'
 interface Tool {
   name: string
   readOnlyHint?: boolean
+  /** Has the server ask the user first, as Google does. Needs `modern`. */
+  asks?: boolean | 'something else'
   run(args: Record<string, unknown>): string
 }
 
+const approval = {
+  resultType: 'input_required',
+  requestState: 'state-1',
+  inputRequests: {
+    approval: {
+      method: 'elicitation/create',
+      params: {
+        mode: 'form',
+        message: 'Send **this**?',
+        requestedSchema: {
+          type: 'object',
+          properties: { choice: { type: 'string', title: 'Allow it?', enum: ['ALLOW_ONCE', 'DENY'], enumNames: ['Allow once', 'Deny'] } },
+          required: ['choice'],
+        },
+      },
+    },
+  },
+}
+
 /** An MCP server with a sign-in of its own, which behaves like the ones that companies run. */
-export async function fakeMcp(tools: Tool[], { register = true, openList = false } = {}) {
+export async function fakeMcp(tools: Tool[], { register = true, openList = false, modern = false } = {}) {
   const codes = new Map<string, URLSearchParams>()
   const live = new Set<string>()
-  const seen = { calls: [] as string[], refreshes: 0, authorized: [] as URLSearchParams[], refuse: false }
+  const seen = { calls: [] as string[], answers: [] as unknown[], refreshes: 0, authorized: [] as URLSearchParams[], refuse: false }
   let refreshToken = ''
   const issue = () => {
     const token = randomUUID()
@@ -60,7 +81,7 @@ export async function fakeMcp(tools: Tool[], { register = true, openList = false
       return json(issue())
     }
     if (url.pathname !== '/mcp') return json({}, 404)
-    const message = JSON.parse(body) as { id?: number; method: string; params: { name: string; arguments: Record<string, unknown> } }
+    const message = JSON.parse(body) as { id?: number; method: string; params: { name: string; arguments: Record<string, unknown>; requestState?: string; inputResponses?: unknown } }
     const known = live.has(request.headers.authorization?.replace('Bearer ', '') ?? '')
     if (!known && !(openList && message.method !== 'tools/call'))
       return json({}, 401, { 'www-authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"` })
@@ -76,9 +97,14 @@ export async function fakeMcp(tools: Tool[], { register = true, openList = false
             annotations: { readOnlyHint },
           })),
         }
+      if (message.method === 'server/discover') return { supportedVersions: ['2026-07-28', '2025-06-18'] }
+      const { asks } = tools.find(({ name }) => name === message.params.name)!
+      if (asks && !message.params.inputResponses) return asks === true ? approval : { resultType: 'input_required', requestState: 's' }
       seen.calls.push(message.params.name)
+      seen.answers.push([message.params.requestState, message.params.inputResponses])
       return { content: [{ type: 'text', text: tools.find(({ name }) => name === message.params.name)!.run(message.params.arguments) }] }
     }
+    if (message.method === 'server/discover' && !modern) return json({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } })
     json({ jsonrpc: '2.0', id: message.id, result: result() })
   })
   await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready))

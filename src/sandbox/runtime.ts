@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import type { AgentRuntime, CheckResult, ToolHandler, ToolSpec, TurnInput, TurnResult } from '../contracts.js'
+import type { AgentRuntime, ChangeHandler, CheckResult, ToolHandler, ToolSpec, TurnInput, TurnResult } from '../contracts.js'
 import type { Connections } from '../connections/index.js'
 import type { Logins } from '../logins.js'
 import type { DockerWorkspace, WorkspaceRun } from '../workspace/docker-workspace.js'
@@ -33,7 +33,7 @@ export interface SandboxOptions {
   mainTools: ToolSpec[]
   workerTools: ToolSpec[]
   leadTools: ToolSpec[]
-  workspace: Pick<DockerWorkspace, 'open'>
+  workspace: Pick<DockerWorkspace, 'open' | 'forget'>
   /** For Jobs that have the browser tool. Shares its saved files with `workspace`. */
   browserWorkspace: Pick<DockerWorkspace, 'open'>
   logins?: Pick<Logins, 'answer'>
@@ -106,8 +106,13 @@ export class SandboxRuntime implements AgentRuntime {
     await this.closeMain?.()
   }
 
-  async run(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult> {
-    if (input.role === 'worker') return this.runWorker(input, signal, onTool)
+  /** All kinds of workspace keep the files of a Job in the same place. */
+  forget(jobId: string) {
+    return this.options.workspace.forget(`job-${jobId}`)
+  }
+
+  async run(input: TurnInput, signal: AbortSignal, onTool: ToolHandler, onChange?: ChangeHandler): Promise<TurnResult> {
+    if (input.role === 'worker') return this.runWorker(input, signal, onTool, onChange)
     // The coordinator runs one main turn at a time.
     // Any thread in the main folder gets the main tools, so only listen to the one taking this turn.
     const current = Promise.withResolvers<string | undefined>()
@@ -156,12 +161,12 @@ export class SandboxRuntime implements AgentRuntime {
     return connections && closedWorkspace ? closedWorkspace : workspace
   }
 
-  private connect(run: WorkspaceRun, names: string[] | undefined, closed: boolean) {
+  private connect(run: WorkspaceRun, names: string[] | undefined, closed: boolean, onChange?: ChangeHandler) {
     const { connections } = this.options
-    if (connections && names?.length) run.serveConnections?.((line) => connections.answer(names, line, closed))
+    if (connections && names?.length) run.serveConnections?.((line) => connections.answer(names, line, closed, onChange))
   }
 
-  private async runWorker(input: TurnInput, signal: AbortSignal, onTool: ToolHandler): Promise<TurnResult> {
+  private async runWorker(input: TurnInput, signal: AbortSignal, onTool: ToolHandler, onChange?: ChangeHandler): Promise<TurnResult> {
     const { home, slots, helperSlots, workerTools, leadTools } = this.options
     const leads = !!input.lead && helperSlots.length > 0
     const workspace = this.workspaceFor(input.tools, input.connections)
@@ -206,7 +211,7 @@ export class SandboxRuntime implements AgentRuntime {
       cleanup.push(() => signal.removeEventListener('abort', over))
       const run = await workspace.open(`job-${jobId}`, life.signal)
       cleanup.push(() => run.cancel())
-      this.connect(run, input.connections, workspace === this.options.closedWorkspace)
+      this.connect(run, input.connections, workspace === this.options.closedWorkspace, onChange)
       const { logins } = this.options
       const { logins: grant } = input
       if (logins && grant) run.serveLogins?.(async (line) => logins.answer(jobId, grant, line))

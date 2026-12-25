@@ -3,6 +3,8 @@ import { z } from 'zod'
 const PROTOCOL = '2025-06-18'
 /** Newer and older versions that work the same for listing and calling tools. */
 const PROTOCOLS = [PROTOCOL, '2025-11-25', '2025-03-26']
+/** From this version on there is no session, and a tool can answer with a question for the user. */
+const MODERN = '2026-07-28'
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 /**
@@ -16,14 +18,19 @@ export class McpError extends Error {
   readonly kind: McpErrorKind
   /** Where the server says how to sign in, if it does. */
   readonly signIn: string | undefined
+  /** The HTTP status, if that was the problem. */
+  readonly status: number | undefined
 
-  constructor(kind: McpErrorKind, message: string, options?: { cause?: unknown; signIn?: string }) {
+  constructor(kind: McpErrorKind, message: string, options?: { cause?: unknown; signIn?: string; status?: number }) {
     super(message, options)
     this.name = 'McpError'
     this.kind = kind
     this.signIn = options?.signIn
+    this.status = options?.status
   }
 }
+
+const CLIENT = { name: 'Dashes', version: '0.0.1' }
 
 const envelope = z.object({
   id: z.union([z.number(), z.string()]).nullish(),
@@ -50,6 +57,45 @@ const callResult = z.object({
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })).default([]),
 })
 
+const choice = z.object({
+  type: z.string().optional(),
+  title: z.string().optional(),
+  enum: z.array(z.string()).optional(),
+  enumNames: z.array(z.string()).optional(),
+  oneOf: z.array(z.object({ const: z.string(), title: z.string().optional() })).optional(),
+})
+const inputRequired = z.object({
+  resultType: z.literal('input_required'),
+  requestState: z.string().optional(),
+  inputRequests: z.record(
+    z.string(),
+    z.object({
+      method: z.string(),
+      params: z.object({ message: z.string().default(''), requestedSchema: z.object({ properties: z.record(z.string(), choice) }).optional() }),
+    }),
+  ),
+})
+
+/** What a server wants the user to choose before it makes a call. */
+export interface McpQuestion {
+  text: string
+  choices: { value: string; label: string }[]
+  /** Where the answer goes, and what the server wants back unchanged. */
+  request: string
+  field: string
+  state?: string
+}
+
+/** Only a form with one choice to make can be asked in a chat. */
+function readQuestion({ inputRequests, requestState }: z.infer<typeof inputRequired>): McpQuestion | undefined {
+  const [[request, asked] = [], ...others] = Object.entries(inputRequests)
+  const [[field, form] = [], ...more] = Object.entries(asked?.params.requestedSchema?.properties ?? {})
+  if (!request || !asked || !field || !form || others.length || more.length || asked.method !== 'elicitation/create') return undefined
+  const choices = form.oneOf?.map((one) => ({ value: one.const, label: one.title ?? one.const })) ?? form.enum?.map((value, i) => ({ value, label: form.enumNames?.[i] ?? value }))
+  if (!choices?.length) return undefined
+  return { text: [asked.params.message, form.title].filter(Boolean).join('\n\n'), choices, request, field, state: requestState }
+}
+
 export type McpTool = z.infer<typeof toolPage>['tools'][number]
 
 export interface CallOptions {
@@ -69,6 +115,8 @@ export class McpClient {
   #connecting: Promise<void> | undefined
   #nextId = 1
   #generation = 0
+  /** Whether the server speaks the newer version. Asked once, before the first change. */
+  #era: boolean | undefined
 
   /** `name` is what errors call the server. */
   constructor(endpoint: string, token: string | (() => Promise<string | undefined>), name = 'T3') {
@@ -102,9 +150,71 @@ export class McpClient {
 
   /** What the tool answered, as text. A failure is only text to the caller. */
   async callForText(name: string, args: Record<string, unknown>, options: CallOptions) {
-    const result = this.#parse(callResult, await this.#request('tools/call', { name, arguments: args }, options))
+    return this.#asText(await this.#request('tools/call', { name, arguments: args }, options))
+  }
+
+  #asText(reply: unknown) {
+    const result = this.#parse(callResult, reply)
     const text = result.content.map((part) => part.text ?? `[${part.type}]`).join('\n')
     return { text: text || JSON.stringify(result.structuredContent ?? {}), failed: result.isError === true }
+  }
+
+  /**
+   * Makes a call that the user has agreed to. A newer server may first want to ask them something itself. Then
+   * nothing has happened, and the same call with `answer` goes on from there.
+   */
+  async callAsUser(
+    tool: McpTool,
+    args: Record<string, unknown>,
+    options: CallOptions,
+    answer?: McpQuestion & { value: string },
+  ): Promise<{ text: string; failed: boolean } | { question: McpQuestion }> {
+    // Some want arguments repeated in headers then. The older way has no such rule.
+    const plain = !JSON.stringify(tool.inputSchema).includes('"x-mcp-header"')
+    if (!plain || !(await this.#isModern(options))) return this.callForText(tool.name, args, options)
+    const params = {
+      name: tool.name,
+      arguments: args,
+      ...(answer && {
+        requestState: answer.state,
+        inputResponses: { [answer.request]: { action: 'accept', content: { [answer.field]: answer.value } } },
+      }),
+    }
+    const reply = await this.#modern('tools/call', params, options, tool.name)
+    if ((reply as { resultType?: string } | null)?.resultType !== 'input_required') return this.#asText(reply)
+    const asked = inputRequired.safeParse(reply)
+    const question = asked.success ? readQuestion(asked.data) : undefined
+    if (!question) throw new McpError('tool', `${this.#name} asks for something that Dashes cannot answer`)
+    return { question }
+  }
+
+  async #isModern({ signal }: CallOptions): Promise<boolean> {
+    if (this.#era === undefined) {
+      try {
+        const { supportedVersions } = z
+          .object({ supportedVersions: z.array(z.string()) })
+          .parse(await this.#modern('server/discover', {}, { timeoutMs: 10_000, signal }))
+        this.#era = supportedVersions.includes(MODERN)
+      } catch (error) {
+        if (signal?.aborted) throw error
+        if (error instanceof McpError && error.kind === 'unauthorized') throw error
+        this.#era = false
+      }
+    }
+    return this.#era
+  }
+
+  #modern(method: string, params: object, options: CallOptions, name?: string): Promise<unknown> {
+    const _meta = {
+      'io.modelcontextprotocol/protocolVersion': MODERN,
+      'io.modelcontextprotocol/clientInfo': CLIENT,
+      'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
+    }
+    return this.#post({ jsonrpc: '2.0', id: this.#nextId++, method, params: { ...params, _meta } }, options, false, {
+      'mcp-protocol-version': MODERN,
+      'mcp-method': method,
+      ...(name && { 'mcp-name': name }),
+    })
   }
 
   async callTool(name: string, args: Record<string, unknown>, options: CallOptions): Promise<unknown> {
@@ -168,7 +278,7 @@ export class McpClient {
         params: {
           protocolVersion: PROTOCOL,
           capabilities: {},
-          clientInfo: { name: 'dashes', version: '0.0.1' },
+          clientInfo: CLIENT,
         },
       },
       { timeoutMs },
@@ -188,6 +298,7 @@ export class McpClient {
     message: { jsonrpc: '2.0'; id?: number; method: string; params?: unknown },
     { timeoutMs, signal }: CallOptions,
     takeSession = false,
+    modern?: Record<string, string>,
   ): Promise<unknown> {
     const timeout = AbortSignal.timeout(timeoutMs)
     try {
@@ -201,7 +312,8 @@ export class McpClient {
           ...(token !== undefined && { authorization: `Bearer ${token}` }),
           'content-type': 'application/json',
           'mcp-protocol-version': takeSession ? PROTOCOL : this.#protocol,
-          ...(this.#sessionId === undefined || takeSession ? {} : { 'mcp-session-id': this.#sessionId }),
+          ...(this.#sessionId === undefined || takeSession || modern ? {} : { 'mcp-session-id': this.#sessionId }),
+          ...modern,
         },
         body: JSON.stringify(message),
         signal: signal === undefined ? timeout : AbortSignal.any([timeout, signal]),
@@ -209,8 +321,8 @@ export class McpClient {
       if (!response.ok) {
         await response.body?.cancel()
         if (response.status === 401) throw this.#refused(response)
-        if (response.status === 404) return 'session_lost'
-        throw new McpError('transport', `${this.#name} answered ${message.method} with HTTP ${response.status}`)
+        if (response.status === 404 && !modern) return 'session_lost'
+        throw new McpError('transport', `${this.#name} answered ${message.method} with HTTP ${response.status}`, { status: response.status })
       }
       if (message.id === undefined) {
         await response.body?.cancel()

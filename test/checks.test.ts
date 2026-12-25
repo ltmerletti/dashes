@@ -52,6 +52,7 @@ function setup(parts: Parts, options: CoordinatorOptions & { db?: Store; now?: (
   const settled: boolean[] = []
   const checks = vi.fn<NonNullable<Parts['check']>>(parts.check ?? (() => nothing))
   const runtime: AgentRuntime = {
+    forget: async () => {},
     async run(input: TurnInput, signal, onTool) {
       const context: Context = JSON.parse(input.prompt.split('\n').at(-1)!)
       const kind = input.role === 'worker' ? 'worker' : context.report ? 'review' : 'owner'

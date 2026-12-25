@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ChangeHandler } from '../src/contracts.js'
 import { Connections, reads } from '../src/connections/index.js'
 import { known } from '../src/connections/known.js'
 import { findServers } from '../src/connections/registry.js'
@@ -10,7 +11,7 @@ import { McpClient } from '../src/mcp.js'
 import { fakeMcp } from './fake-mcp.js'
 
 const never = new AbortController().signal
-const mail = [
+const mail: Parameters<typeof fakeMcp>[0] = [
   { name: 'search', readOnlyHint: true, run: ({ query }: Record<string, unknown>) => `found ${query}` },
   { name: 'send', readOnlyHint: false, run: () => 'sent' },
 ]
@@ -55,6 +56,71 @@ describe('connections', () => {
     // The token is in a file that only Dashes can read, and in no answer.
     expect(statSync(join(home, 'connections.json')).mode & 0o777).toBe(0o600)
     expect(JSON.stringify([await ask({}), await ask({ tool: 'nope', args: {} })])).not.toContain(access!.token)
+  })
+
+  it('only prepare a call that changes something, and make it when the coordinator says so', async () => {
+    const { connections, access } = await connect()
+    connections.save('mail', { url: server.url, about: 'Email', tools: ['search'], changes: ['send'], access: access! })
+    const prepared = vi.fn(() => 'Prepared as change 1.')
+    const ask = async (question: object, onChange: ChangeHandler | undefined = prepared) =>
+      JSON.parse(await connections.answer(['mail'], JSON.stringify({ id: 1, server: 'mail', ...question }), true, onChange))
+    expect((await ask({})).text).toMatch(/search: Does search\n\nThese change something, .*:\nsend: Does send/)
+    expect(await ask({ tool: 'send', args: { query: 'hi' } })).toEqual({ id: 1, text: 'Prepared as change 1.' })
+    expect(prepared).toHaveBeenCalledExactlyOnceWith('mail', 'send', { query: 'hi' })
+    expect(await ask({ tool: 'send', args: { nope: 1 } })).toMatchObject({ failed: true, text: expect.stringContaining('does not take nope') })
+    // Once in a run it hears what the owner would not get to see.
+    expect(await ask({ tool: 'send', args: {} })).toMatchObject({ failed: true, text: expect.stringContaining('You left out query') })
+    expect((await ask({ tool: 'send', args: {} })).text).toBe('Prepared as change 1.')
+    // A quick check has nobody who could prepare anything.
+    expect(JSON.parse(await connections.answer(['mail'], JSON.stringify({ id: 1, server: 'mail', tool: 'send', args: {} }), true))).toMatchObject({ failed: true })
+    expect(server.seen.calls).toEqual([])
+    expect(await connections.change('mail', 'send', { query: 'hi' }, never)).toEqual({ status: 'done', text: 'sent' })
+    expect(await connections.change('mail', 'search', {}, never)).toMatchObject({ status: 'refused' })
+    expect(await connections.change('other', 'send', {}, never)).toMatchObject({ status: 'refused' })
+    expect(server.seen.calls).toEqual(['send'])
+  })
+
+  it('tell a call that failed from one that nobody knows about', async () => {
+    const { connections, access } = await connect()
+    connections.save('mail', { url: server.url, about: 'Email', tools: ['search'], changes: ['send', 'gone'], access: access! })
+    const real = fetch
+    const answer = (reply: () => Promise<Response>) =>
+      vi.stubGlobal('fetch', (url: string, init?: RequestInit) => (String(init?.body).includes('tools/call') ? reply() : real(url, init)))
+    const send = async (tool = 'send') => (await connections.change('mail', tool, {}, never)) as { status: string }
+    expect(await send('gone')).toMatchObject({ status: 'refused', text: expect.stringContaining('no longer has') })
+    answer(async () => new Response('', { status: 429 }))
+    expect((await send()).status).toBe('refused')
+    answer(async () => new Response('', { status: 502 }))
+    expect((await send()).status).toBe('unknown')
+    answer(async () => Promise.reject(new TypeError('fetch failed')))
+    expect((await send()).status).toBe('unknown')
+    vi.unstubAllGlobals()
+    server.close()
+    expect((await send()).status).toBe('refused')
+  })
+
+  it('hand back what a newer server asks the user, and go on with their answer', async () => {
+    const { connections, access } = await connect({ modern: true })
+    connections.save('mail', { url: server.url, about: 'Email', tools: ['search'], changes: ['send'], access: access! })
+    mail[1].asks = true
+    try {
+      const reply = await connections.change('mail', 'send', { query: 'hi' }, never)
+      if (!('question' in reply)) throw new Error('No question')
+      expect(reply.question).toMatchObject({
+        text: 'Send **this**?\n\nAllow it?',
+        choices: [
+          { value: 'ALLOW_ONCE', label: 'Allow once' },
+          { value: 'DENY', label: 'Deny' },
+        ],
+      })
+      expect(server.seen.calls).toEqual([])
+      expect(await connections.change('mail', 'send', { query: 'hi' }, never, { ...reply.question, value: 'ALLOW_ONCE' })).toEqual({ status: 'done', text: 'sent' })
+      expect(server.seen.answers).toEqual([['state-1', { approval: { action: 'accept', content: { choice: 'ALLOW_ONCE' } } }]])
+      mail[1].asks = 'something else'
+      expect(await connections.change('mail', 'send', {}, never)).toMatchObject({ status: 'refused', text: expect.stringContaining('cannot answer') })
+    } finally {
+      mail[1].asks = false
+    }
   })
 
   it('keep commands that a Job wrote, for every Job that cannot reach the web', async () => {
@@ -134,7 +200,7 @@ describe('the list of servers', () => {
     )
     vi.stubGlobal('fetch', fetched)
     expect((await findServers(['Gmail'], never)).checked).toEqual([
-      { name: 'gmail', runBy: 'Google', about: 'Gmail: search and read email' },
+      { name: 'gmail', runBy: 'Google', about: 'Gmail: email' },
     ])
     expect((await findServers(['email'], never)).checked?.map(({ name }) => name)).toEqual(['gmail', 'fastmail'])
     expect(fetched).not.toHaveBeenCalled()

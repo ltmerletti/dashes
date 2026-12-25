@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { containerFiles } from './container-files.js'
@@ -302,6 +302,14 @@ export class DockerWorkspace {
       else await removeContainer(docker, name, true)
     }
     await unlink(lock)
+  }
+
+  /** Deletes the saved files of a Job. */
+  async forget(job: string): Promise<void> {
+    jobSchema.parse(job)
+    const at = join(this.config.stateDir, job)
+    if (existsSync(`${at}.lock`)) throw new Error(`${job} is still open`)
+    await rm(`${at}.tar`, { force: true })
   }
 
   async open(job: string, signal?: AbortSignal): Promise<WorkspaceRun> {

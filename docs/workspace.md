@@ -66,6 +66,24 @@ The worker cannot read the password from:
 - the screen or keyboard, because the virtual screen needs a key that only user 1001 can read
 - the page, because that Chrome closes before the worker gets the session. Anything the site stored with the password in it is left out
 
+### Changes
+
+Everything that is not marked as reading goes through one path in `src/coordinator.ts`:
+
+1. `mcp gmail reply JSON` in the container checks the arguments and stores the call. Once in a run, the worker is told which arguments it left out, because a reply to message 17 doesn't show the owner who gets it. The worker gets a number, and names the ones that should go ahead in its report. The rest is dropped.
+2. The main agent reviews them with the report. It can send the work back or drop them.
+3. Dashes texts the owner the whole call, all arguments included, and writes out characters that would be invisible. No agent writes that text. A call that doesn't fit in 6,000 characters is refused.
+4. The main agent calls `carry_out` with the words of the owner that say yes. Dashes checks that they are in the message being answered, and that it came after the call had arrived on their screen. A message that Dashes wrote itself, such as the one after a sign-in, never counts.
+5. Dashes makes exactly the stored call, once. If the server doesn't answer, or Dashes goes down in the middle, the owner is told that nobody knows whether it went through, and has to say yes again before it is tried a second time.
+
+A repeating Job can do it without asking if the owner said so. The main agent then sets up the Job with their words, and Dashes checks that they wrote them. This can only be set while a message of the owner is answered, so nothing a worker read can add it. In the review the main agent compares each change with those words, and calls `carry_out` if it fits. A Job can do this 20 times a day. After that it asks.
+
+A server can answer with a question for the owner instead, which the MCP version of 2026-07-28 allows and Google does. Dashes texts the question and its choices, and repeats the call with the answer.
+
+An open question lapses after three days. Stopping or changing a Job drops what the owner hasn't seen yet.
+
+Disconnecting an account stops its Jobs and deletes their saved files, reports and pictures. The chat, the threads in T3 and older backups are not changed. Dashes does not revoke the sign-in at the company, because Google ends all of them at once.
+
 What is still possible:
 
 - **The worker has the session.** It can do in the account what a signed-in person can, and could send the cookies to any website, where they work until the site ends the session. On some sites that is enough to change the password or read saved details.
@@ -78,14 +96,14 @@ Logins are in `logins.json` in the state folder, readable only by the user Dashe
 
 ## Connections
 
-A Job can read the owner's email, calendar and other accounts through MCP servers that the companies run themselves. `src/connections/known.ts` is the list of checked ones. For each, the company's documentation names the address, the sign-in is on the company's own domain, and the sign-in asks for reading only where there is such a choice. To add one, check the same things.
+A Job can use the owner's email, calendar and other accounts through MCP servers that the companies run themselves. `src/connections/known.ts` is the list of checked ones. For each, the company's documentation names the address, the sign-in is on the company's own domain, and the sign-in asks for reading only where there is such a choice. `change` holds what to ask for once the owner wants something changed there. To add one, check the same things.
 
 If the owner asks for something that is not connected, the main agent calls `find_connection`. It looks in that list first and then in the public MCP registry, where it only takes servers that are on the domain of the publisher and reached over HTTPS. Packages are never offered, because those would run someone's code on the server.
 
 How it works:
 
 1. The main agent calls `connect_account`. Dashes texts the owner a link, which works for 20 minutes and leads to the sign-in page of the company. That page sends the browser back to `/callback` on port 3774, which `tailscale serve` shows to the owner's devices under https. Dashes asks Tailscale for that address each time. If there is none, the owner sends the address their browser ended on, and Dashes takes the code from it without showing it to an agent. The main agent then gets a message that the owner signed in and carries on. Only servers on the list, or addresses that `find_connection` gave, can be connected this way. `dashes connections add` does the same on the server, and takes a key with `--key`. Both use OAuth with PKCE. The token goes in `connections.json` in the state folder, readable only by the user Dashes runs as.
-2. Only tools that the server marks with `readOnlyHint` are allowed, unless the owner picks others with `--tools`.
+2. A worker can use the tools that the server marks with `readOnlyHint`. The others are saved apart, as `changes`, and a worker can only prepare a call of those (see below). If a server marks nothing, the owner picks the ones that read with `--tools`.
 3. When a run with connections starts, Dashes starts `mcp --serve` in its container with `docker exec` and keeps its input and output. `mcp gmail TOOL JSON` in the container asks it through `/tmp/dashes-mcp.sock`.
 4. Dashes checks that the Job has that connection and that the tool is allowed, calls the server itself and sends back the answer. The container never holds the token. Quick checks work the same way.
 5. The first time a connection is used, the main agent is told that it has no commands yet and starts a task to write some. These are scripts that answer a common question in one call, where an agent would otherwise need a dozen. A worker saves one with `mcp gmail --save NAME FILE ABOUT`, and every later Job with that connection sees it and runs it with `mcp gmail NAME WORDS`. Dashes itself knows nothing about any one service.
@@ -100,6 +118,7 @@ What is still possible:
 - **The report.** A fooled worker could still write something wrong in its report. The main agent reads that before the owner does.
 - **Both at once.** A Job with a connection and the browser can send out what it read. Dashes refuses the first time and says why, and the main agent can insist if the owner asked for something that has to come from the web too.
 - **Files that stay.** What a Job saved from an account stays in its files. A Job whose connection was removed still gets no web, but one that is changed to do without the connection does.
+- **A standing instruction.** With one, a fooled worker could prepare something the owner never meant, and only the main agent stands in between. The daily limit keeps that small.
 - **`readOnlyHint` is the company's word.** For a server that is not on the list, check its tools before relying on it.
 
 ## Run tests

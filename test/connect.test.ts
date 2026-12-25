@@ -42,7 +42,7 @@ async function setup(address = true, options = {}) {
   return { connections, connector, done, start }
 }
 
-it('signs in with one tap on a link, and lets Jobs only read', async () => {
+it('signs in with one tap on a link, and keeps apart what reads and what changes something', async () => {
   const { connections, start, done } = await setup()
   const started = await start()
   if (!('link' in started)) throw new Error('No link')
@@ -52,7 +52,7 @@ it('signs in with one tap on a link, and lets Jobs only read', async () => {
   await vi.waitFor(() => expect(done).toHaveBeenCalledExactlyOnceWith())
   expect(connections.list()).toEqual({ mail: 'mail, at 127.0.0.1' })
   const saved = JSON.parse(readFileSync(join(home, 'connections.json'), 'utf8')).mail
-  expect(saved.tools).toEqual(['search'])
+  expect(saved).toMatchObject({ tools: ['search'], changes: ['send'] })
   // The link and the address it led back to work once.
   expect((await fetch(started.link)).status).toBe(410)
   expect((await fetch(page.url)).status).toBe(410)
@@ -98,6 +98,24 @@ it('asks once for an ID that a company wants, for all of its services', async ()
   // An ID is made for one address, so another one needs another ID.
   const elsewhere = new Connector(home, new Connections(home), port, async () => 'https://box.example.ts.net')
   expect(await elsewhere.start('calendar', {}, done)).toEqual({ steps: expect.stringContaining('add https://box.example.ts.net/callback') })
+})
+
+it('asks to change things only once the owner wants that, and then keeps it', async () => {
+  const { connections, connector, done } = await setup()
+  known.splice(0, known.length, { name: 'mail', by: 'Mail', url: server.url, about: 'Mail', scope: 'read', change: 'read write' })
+  const sign = async (more = {}) => {
+    const started = await connector.start('mail', more, done)
+    if (!('link' in started)) throw new Error('No link')
+    done.mockClear()
+    await fetch(started.link)
+    await vi.waitFor(() => expect(done).toHaveBeenCalledExactlyOnceWith())
+    return [server.seen.authorized.at(-1)!.get('scope'), connections.changes('mail')]
+  }
+  expect(await sign()).toEqual(['read', []])
+  expect(await sign({ change: true })).toEqual(['read write', ['send']])
+  expect(await sign()).toEqual(['read write', ['send']])
+  delete known[0].change
+  await expect(connector.start('mail', { change: true }, done)).rejects.toThrow('can only read in mail')
 })
 
 it('refuses what it cannot start', async () => {

@@ -233,7 +233,7 @@ async function manageConnections(home: string, args: string[], signal: AbortSign
   const { positionals, values } = parseArgs({
     args,
     allowPositionals: true,
-    options: { key: { type: 'boolean', default: false }, tools: { type: 'string' } },
+    options: { key: { type: 'boolean', default: false }, change: { type: 'boolean', default: false }, tools: { type: 'string' } },
   })
   const [action, name, address, ...rest] = positionals
   const connections = new Connections(home)
@@ -261,6 +261,7 @@ async function manageConnections(home: string, args: string[], signal: AbortSign
 
   const about = server?.about ?? (await ask('What is it for, in a few words?', { signal, fallback: name }))
 
+  if (values.change && server?.scope && !server.change) throw new Usage(`Dashes can only read in ${name}.`)
   let access: Connection['access']
   if (values.key) access = await ask('Key:', { hidden: true, signal })
   else {
@@ -268,7 +269,7 @@ async function manageConnections(home: string, args: string[], signal: AbortSign
     const given = await signInTo({
       url,
       name,
-      scope: server?.scope,
+      scope: (values.change && server?.change) || server?.scope,
       params: server?.params,
       signal: AbortSignal.any([signal, AbortSignal.timeout(20 * 60_000)]),
       async askClient() {
@@ -290,13 +291,16 @@ async function manageConnections(home: string, args: string[], signal: AbortSign
   const wanted = values.tools?.split(',').map((tool) => tool.trim())
   const missing = wanted?.find((tool) => !tools.some(({ name }) => name === tool))
   if (missing) throw new Usage(`${name} has no tool ${missing}. It has ${tools.map(({ name }) => name).join(', ')}.`)
-  const allowed = wanted ?? tools.filter(reads).map(({ name }) => name)
+  // Some servers do not say what their tools do. Then the owner can, but not against what the server says.
+  const allowed = tools.filter((tool) => (wanted ? wanted.includes(tool.name) && tool.annotations?.readOnlyHint !== false : reads(tool))).map(({ name }) => name)
+  const may = values.change || values.key || !server?.scope
+  const changes = tools.filter(({ name }) => !allowed.includes(name) && (wanted?.includes(name) ?? may)).map(({ name }) => name)
   if (!allowed.length)
     throw new Usage(`${name} does not say which of its tools only read, so choose some with --tools: ${tools.map(({ name }) => name).join(', ')}`)
-  connections.save(name, { url, about, tools: allowed, access })
+  connections.save(name, { url, about, tools: allowed, ...(changes.length && { changes }), access })
   console.log(`\nConnected. Jobs that need ${name} can use ${allowed.join(', ')}.`)
-  if (!wanted && allowed.length < tools.length)
-    console.log(`Left out because they can change something: ${tools.filter((tool) => !reads(tool)).map(({ name }) => name).join(', ')}`)
+  if (changes.length) console.log(`Dashes asks you each time before it uses ${changes.join(', ')}.`)
+  else if (!wanted && allowed.length < tools.length) console.log(`It can only read there. To let it send or change things too, run this again with --change.`)
   console.log('What a job reads there goes to the model you use.')
 }
 

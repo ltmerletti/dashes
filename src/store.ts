@@ -27,6 +27,10 @@ export interface Job {
   fix: string | null
   /** The latest things reviews said to fix, for every later run. */
   corrections: { at: number; text: string }[]
+  /** JSON with the names of connections it no longer has. Its files can still hold what it read there. */
+  left_connections: string
+  /** The words of the owner that let a repeating Job change something each time without asking. */
+  may: string | null
   /** Times in a row a review sent the work back. */
   redos: number
   /** Null for Jobs from before they had names. */
@@ -58,6 +62,10 @@ export interface Turn {
   input: string | null
   attempt: number
   not_before: number
+  /** The channel's name for the owner's message. Missing if Dashes started the turn on their behalf. */
+  message: string | null
+  /** If Dashes started it, the turn with the message of the owner that led to it. */
+  cause: number | null
   /** The worker turn a review is about. */
   report: number | null
   /** For a worker, what a check had printed when the run started. */
@@ -68,6 +76,14 @@ export interface Delivery {
   body: string
   /** The picture that `body` is the caption of. */
   picture: number | null
+  /** The change that `body` shows. */
+  change: number | null
+}
+/** Something about the owner that the main agent always sees. */
+export interface Fact {
+  id: number
+  fact: string
+  at: number
 }
 export const NEVER = Number.MAX_SAFE_INTEGER
 /** How much of an old message a search shows. */
@@ -172,6 +188,17 @@ const migrations = [
   ALTER TABLE jobs ADD COLUMN again_left INTEGER NOT NULL DEFAULT 0;`,
 
   `ALTER TABLE jobs ADD COLUMN connections TEXT NOT NULL DEFAULT '[]';`,
+
+  `CREATE TABLE changes (
+    id INTEGER PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs(id), turn INTEGER NOT NULL REFERENCES turns(id),
+    connection TEXT NOT NULL, tool TEXT NOT NULL, args TEXT NOT NULL, status TEXT NOT NULL, at INTEGER NOT NULL,
+    seen INTEGER, outcome TEXT, question TEXT, ruled INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX job_changes ON changes(job,status);
+  ALTER TABLE outbox ADD COLUMN change INTEGER REFERENCES changes(id);
+  ALTER TABLE turns ADD COLUMN cause INTEGER REFERENCES turns(id);
+  ALTER TABLE jobs ADD COLUMN left_connections TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE jobs ADD COLUMN may TEXT;`,
 ]
 
 /** One coordinator per database. Each asynchronous side effect has a durable claim. */
@@ -221,6 +248,22 @@ export class Store {
   set(key: string, value: string) {
     this.exec('INSERT OR REPLACE INTO settings VALUES (?,?)', key, value)
   }
+  /** What the owner said about themselves that stays true. */
+  facts(): Fact[] {
+    return JSON.parse(this.get('about') ?? '[]')
+  }
+  /**
+   * Removes what Jobs read and reported. The task, and what was texted about it, stay.
+   * With `secure_delete` on, the old text is overwritten.
+   */
+  wipe(job: number) {
+    const gone = JSON.stringify({ outcome: 'result', summary: 'Removed with the account it came from.' })
+    this.exec("UPDATE turns SET output=?,found=NULL WHERE job=? AND kind='worker' AND output IS NOT NULL", gone, job)
+    this.exec('UPDATE turns SET input=NULL WHERE job=? AND status NOT IN (?,?)', job, 'queued', 'running')
+    this.exec("UPDATE pictures SET data=x'',caption='' WHERE turn IN (SELECT id FROM turns WHERE job=?)", job)
+    this.exec("UPDATE jobs SET handoff=NULL,found=NULL,fix=NULL,corrections='[]' WHERE id=?", job)
+    this.exec("UPDATE changes SET args='{}',outcome=NULL,question=NULL WHERE job=?", job)
+  }
   /** Where a channel should carry on from, and when it last had news. */
   setOffset(key: string, offset: number, at: number) {
     this.set(key, String(offset))
@@ -241,9 +284,9 @@ export class Store {
   job(id: number): Job | undefined {
     return this.jobs('id=?', id)[0]
   }
-  queue(kind: Turn['kind'], body: string, link: { job?: Job; replyTo?: string; report?: number; message?: string } = {}) {
+  queue(kind: Turn['kind'], body: string, link: { job?: Job; replyTo?: string; report?: number; message?: string; cause?: number } = {}) {
     const { lastInsertRowid } = this.exec(
-      'INSERT INTO turns(kind,body,job,revision,reply_to,report,message) VALUES (?,?,?,?,?,?,?)',
+      'INSERT INTO turns(kind,body,job,revision,reply_to,report,message,cause) VALUES (?,?,?,?,?,?,?,?)',
       kind,
       body,
       link.job?.id ?? null,
@@ -251,6 +294,7 @@ export class Store {
       link.replyTo ?? null,
       link.report ?? null,
       link.message ?? null,
+      link.cause ?? null,
     )
     return Number(lastInsertRowid)
   }

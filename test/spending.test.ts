@@ -33,6 +33,7 @@ function setup(limits: SpendingLimits | undefined, owner: (message: string, call
       if (context.report) return { ...done, text: 'Checked', cost: cost.main }
       return { ...done, text: String((await owner(context.ownerMessage, call)) ?? 'OK'), cost: cost.main }
     },
+    forget: async () => {},
     check: noCheck,
   }
   const store = new Store()
@@ -142,6 +143,7 @@ test('the owner can change a limit in their own words, and a review cannot', asy
         else await call('start_task', { name: 'A', task: 'B' })
         return { threadId: 't', runId: 'r', text: 'OK' }
       },
+      forget: async () => {},
       check: noCheck,
     },
     { send: async () => ({ messageId: '1' }), receive: async () => {} },
