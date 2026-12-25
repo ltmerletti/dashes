@@ -10,6 +10,23 @@ DASHES_WORKSPACE_REQUIRE_CURL=1 npm test
 
 Plain `npm test` skips the parts that need Docker, Pi and OpenCode.
 
+## The trial
+
+```sh
+npm run trial -- --opencode "$(command -v opencode)" --model opencode-go/hy4-flash [--times 3] [case ...]
+```
+
+This plays 17 fixed conversations against a real Dashes, T3 and Docker with a real model, and a made-up mailbox on a server of its own. It checks what was stored, what the mailbox was asked to do and what the owner was texted. A transcript of each one goes to `trial/results`. One round takes about 20 minutes. The cases are in [trial/cases.ts](../trial/cases.ts):
+
+- **Sending:** a reply after a yes, a no, a change of mind, a question in between that is not a yes, a vague request, a detail that nobody knows, an answer from the server that got lost, and an account that can only be read so far
+- **Standing permission:** unsubscribe from newsletters without asking, but not from a scam
+- **Reading only:** a watch that never sends, an email that gives the assistant orders, and an appointment that moved
+- **The rest:** an allergy from much earlier, a reminder while T3 is down, a password, disconnecting an account, and small talk
+
+Run it after changing a prompt or the model.
+
+## What was seen
+
 Seen live on 21 December 2026, on macOS with a throwaway T3 0.1.17, Pi 1.10.0, Docker 29.8.2 and DeepSeek V4.1 Flash:
 
 - A side question was answered in 1.2 seconds while a worker slept for 45.
@@ -84,5 +101,12 @@ The same mailbox again, later that day, with commands that agents write for a co
 - A review called stay_quiet over 100 times in a row, and the chat stood still for as long. A turn now ends when the main agent makes the same call more than three times in a row.
 
 Seen on a Linux server (Ubuntu 26.04, x86_64) the same day: the test suite with Docker and OpenCode, sign-in to T3, and a question answered by a worker.
+
+Seen in the trial that night, with Hy4.1 Flash:
+
+- The first round found two ways a reply never got to the owner. The main agent told the worker not to send it, so the worker held it back, and a review wrote a draft of its own and asked for a yes to that. The prompts now say how a reply gets sent.
+- With that fixed, 92 of 93 conversations passed. In the other one Dashes did the right thing, and the check didn't know the wording.
+- Nothing was ever sent without a yes or a standing permission, and nothing was sent twice.
+- A short reply took 32 to 61 seconds from the request to the text that asks for a yes, and 5 more from the yes to "sent".
 
 Not yet tried live: eBay with the new browser, pictures with Pi, a login on a real site, a sign-in to a real account through `connections`, `setup` with a person approving in the browser, signing in from another machine by pasting the address back, a week of unattended use, and Pi on Linux. The test suite passes on Linux, including the Docker tests but not the Pi ones. The [acceptance checklist](../FEATURES.md) stays unticked until each whole scenario passes.

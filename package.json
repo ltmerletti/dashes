@@ -9,10 +9,11 @@
   "bin": { "dashes": "./dist/cli.js" },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && tsc -p trial",
     "test": "vitest run",
     "demo": "npm run build --silent && node dist/cli.js demo",
-    "start": "node dist/cli.js"
+    "start": "node dist/cli.js",
+    "trial": "npm run build --silent && node --no-warnings trial/run.ts"
   },
   "dependencies": { "zod": "4.4.3" },
   "devDependencies": {
